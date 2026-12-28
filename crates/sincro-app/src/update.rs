@@ -262,28 +262,84 @@ impl Updater {
         if matches!(self.state, State::Current) {
             return;
         }
-        egui::Window::new("Atualização do Sincro").anchor(egui::Align2::CENTER_CENTER,egui::Vec2::ZERO).collapsible(false).resizable(false).show(ctx,|ui|{
-            ui.set_width(360.);
-            ui.label(&self.message);
-            if busy {ui.label("Pare de transmitir ou assistir antes de atualizar.");}
-            if self.task.is_some(){ui.spinner();return;}
-            if let State::Available(update)=&self.state {
-                ui.label("O Sincro vai baixar a versão, conferir o arquivo e reiniciar. Seus grupos e ajustes serão mantidos.");
-                if ui.add_enabled(!busy,egui::Button::new(format!("Baixar versão {}",update.version))).clicked(){
-                    let State::Available(update)=std::mem::replace(&mut self.state,State::Downloading) else{return;};
-                    self.message="Baixando e verificando…".into();
-                    self.task=Some(thread::spawn(move||update.download(&std::env::current_exe()?).map(|file|State::Ready(file,update.asset))));
-                }
-            }else if matches!(self.state,State::Ready(..)) && ui.add_enabled(!busy,egui::Button::new("Instalar e reiniciar")).clicked() &&
-                let State::Ready(download,asset)=std::mem::replace(&mut self.state,State::Current){
-                    match verify(&download.0,&asset).and_then(|()|std::env::current_exe()).and_then(|exe|replace(&exe,download).map(|()|exe)){
-                        Ok(exe)=>{self.restart=Some(exe);ctx.send_viewport_cmd(egui::ViewportCommand::Close);}
-                        Err(_)=> {self.state=State::Failed;self.message="Não foi possível instalar nesta pasta. Confira as permissões.".into();},
-                    }
+        use crate::style::{self, Dialog, Face, Reply};
+        let label = match &self.state {
+            State::Available(update) => format!("Baixar versão {}", update.version),
+            State::Ready(..) => "Instalar e reiniciar".into(),
+            _ => String::new(),
+        };
+        let waiting = self.task.is_some();
+        let reply = Dialog {
+            id: "atualizacao",
+            title: "Atualização do Sincro",
+            detail: "Seus grupos e ajustes continuam aqui.",
+            color: style::MINT,
+            faces: &[Face::Bear],
+            cancel: "Agora não",
+            action: (!label.is_empty() && !waiting).then_some((label.as_str(), !busy)),
+        }
+        .show(ctx, |ui| {
+            ui.spacing_mut().item_spacing.y = 6.;
+            ui.label(style::strong(&self.message, 16.));
+            if busy {
+                let text = style::muted("Pare de transmitir ou assistir antes de atualizar.", 15.);
+                ui.label(text.color(style::WARN));
             }
-            if ui.button("Agora não").clicked(){self.state=State::Current; self.message="Verificação adiada.".into();}
+            if waiting {
+                ui.spinner();
+            } else if matches!(self.state, State::Available(_)) {
+                ui.label(style::muted(
+                    "O Sincro vai baixar a versão, conferir o arquivo e pedir para reiniciar.",
+                    15.,
+                ));
+            }
+            ui.add_space(10.);
         });
+        // Fechar durante o download não o cancela, então a janela fica até ele terminar.
+        if waiting {
+            return;
+        }
+        match reply {
+            Reply::Stay => {}
+            Reply::Close => {
+                self.state = State::Current;
+                self.message = "Verificação adiada.".into();
+            }
+            Reply::Confirm => self.advance(ctx),
+        }
     }
+
+    fn advance(&mut self, ctx: &egui::Context) {
+        match std::mem::replace(&mut self.state, State::Downloading) {
+            State::Available(update) => {
+                self.message = "Baixando e verificando…".into();
+                self.task = Some(thread::spawn(move || {
+                    update
+                        .download(&std::env::current_exe()?)
+                        .map(|file| State::Ready(file, update.asset))
+                }));
+            }
+            State::Ready(download, asset) => {
+                self.state = State::Current;
+                let installed = verify(&download.0, &asset)
+                    .and_then(|()| std::env::current_exe())
+                    .and_then(|exe| replace(&exe, download).map(|()| exe));
+                match installed {
+                    Ok(exe) => {
+                        self.restart = Some(exe);
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    Err(_) => {
+                        self.state = State::Failed;
+                        self.message =
+                            "Não foi possível instalar nesta pasta. Confira as permissões.".into();
+                    }
+                }
+            }
+            other => self.state = other,
+        }
+    }
+
     pub fn restart_if_needed(&self) {
         if let Some(exe) = &self.restart
             && let Err(e) = Command::new(exe).spawn()

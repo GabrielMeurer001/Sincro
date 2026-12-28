@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod runtime;
+mod style;
 mod ui;
 mod update;
 mod video_view;

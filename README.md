@@ -1,67 +1,93 @@
-<p align="center"><img src="crates/sincro-app/assets/eclipse.png" width="88" alt=""></p>
+<p align="center"><img src="crates/sincro-app/assets/eclipse.png" width="80" alt=""></p>
 <h1 align="center">Sincro</h1>
-<p align="center">Compartilhe uma tela com seus amigos na mesma rede do Radmin VPN.</p>
-<p align="center"><strong>Windows 11 x64 · 2 a 5 pessoas · até 1080p a 60 fps</strong></p>
-<p align="center"><a href="https://github.com/GabrielMeurer001/Sincro/releases/latest"><strong>Baixar o Sincro para Windows</strong></a> · <a href="#som-da-transmissão">Configurar o som</a> · <a href="#atualizações">Atualizações</a></p>
+<p align="center">Compartilhe uma tela ou janela com seus amigos pelo Radmin VPN.<br>Mostre o jogo e deixe o áudio da chamada fora da transmissão.</p>
+<p align="center"><strong>Windows 11 x64 · 2 a 5 pessoas · até 1080p a 60 FPS</strong></p>
+<p align="center">
+  <a href="https://github.com/GabrielMeurer001/Sincro/releases/latest/download/sincro.exe"><strong>Baixar sincro.exe</strong></a> ·
+  <a href="https://github.com/GabrielMeurer001/Sincro/releases/latest">ZIP e notas da versão</a> ·
+  <a href="#primeira-sala">Primeira sala</a> ·
+  <a href="#som-da-transmissão">Som</a> ·
+  <a href="#atualizações">Atualizações</a>
+</p>
 
-![Entrada do Sincro em tema Eclipse](media/entrada.png)
+![Sala Jogos com a lista de amigos, a sala ativa em verde e o botão Compartilhar tela no canto inferior direito](media/sala.png)
+
+## Novidades da 0.2.0
+
+Os bichinhos agora identificam grupos e amigos. Na barra à esquerda, a casa leva aos grupos salvos, o ícone de pessoas abre os convites e o último botão abre as configurações. A sala selecionada aparece em verde-menta. Para transmitir, procure o botão pêssego **Compartilhar tela**.
 
 ## Instalação no Windows
 
-O **sincro.exe** da release é portátil e já vem compilado para Windows 11 x64, com o runtime do Visual C++ vinculado estaticamente a partir da v0.1.1. Coloque o arquivo em uma pasta com permissão de escrita e abra com dois cliques. Se preferir o pacote com guia e licenças, extraia o ZIP **Sincro-…-win64.zip** antes de abrir. O arquivo *Source code* contém o código para desenvolvimento.
+1. Baixe o [executável portátil](https://github.com/GabrielMeurer001/Sincro/releases/latest/download/sincro.exe) e guarde-o em uma pasta onde sua conta possa gravar. Se preferir o ZIP com guia e licenças, extraia os arquivos antes de abrir.
+2. Instale o [Radmin VPN](https://www.radmin-vpn.com/) em cada PC e conecte todos à mesma rede. Compartilhe a senha da rede em particular.
+3. Abra **sincro.exe** com dois cliques. O programa já vem compilado com o runtime do Visual C++ incorporado. No Windows 11 N, instale também o [Media Feature Pack da Microsoft](https://support.microsoft.com/pt-br/windows/experience/platform-variants/media-feature-pack-for-windows-n).
 
-Cada usuário tem sua própria identidade e configurações em `%LOCALAPPDATA%\Sincro`. Para instalar em outro PC, distribua apenas o executável ou o pacote portátil. No Windows 11 N, instale o [Media Feature Pack da Microsoft](https://support.microsoft.com/pt-br/windows/experience/platform-variants/media-feature-pack-for-windows-n).
+Cada usuário tem uma identidade própria em `%LOCALAPPDATA%\Sincro`. Distribua só o executável ou o ZIP. Guarde os arquivos de identidade e configuração no PC de origem.
 
 ## Primeira sala
 
-1. Conecte os computadores à mesma rede no [Radmin VPN](https://www.radmin-vpn.com/). Compartilhe a senha da rede separadamente e só com quem você conhece.
-2. Baixe **sincro.exe** na versão mais recente e guarde em uma pasta onde você possa gravar arquivos. Todos devem usar a mesma versão.
-3. Crie um grupo. Em **Convite e membros**, copie o convite e envie para seus amigos. Eles escolhem **Entrar com convite** e colam o código. Confira os pedidos antes de aprovar.
-4. Entrem na mesma sala. Clique em **Compartilhar tela**, escolha uma tela ou janela e confirme em **Iniciar transmissão**. Entrar na sala por si só não inicia a captura.
-5. Quem quiser assistir pode clicar na transmissão e ajustar o volume local de 0 a 100% ou silenciar.
+| Quem | Como entrar |
+| --- | --- |
+| Quem cria o grupo | Clique em **Criar um grupo**, informe o nome e seu apelido e escolha **Criar grupo e entrar**. Abra **Convite e membros** na barra lateral e clique em **Copiar convite**. |
+| Quem recebe o convite | Clique em **Entrar com convite**, cole o código, confira os dados do grupo e clique em **Pedir para entrar**. |
+| Quem criou o grupo | Confira cada pedido antes de clicar em **Aprovar**. |
 
-O Sincro procura o adaptador ativo do Radmin e tenta reencontrar membros aprovados do grupo. Se a escolha do adaptador for ambígua, selecione-o em **Configurações**. Se a descoberta falhar, use **Conectar por IP VPN** com o endereço do amigo no Radmin.
+<p align="center"><img src="media/entrada.png" width="760" alt="Criação do grupo com as salas Geral, Jogos e Desenvolvimento"></p>
 
-![Sala Jogos com o painel de amigos](media/sala.png)
+Entrem na mesma sala. Quem vai transmitir escolhe **Compartilhar tela** e seleciona um monitor em **Telas** ou um programa em **Janelas**. Ajuste o cursor, a prévia e a qualidade. A captura só começa ao confirmar **Iniciar transmissão**.
+
+Quem assiste pode escolher uma transmissão, entrar em tela cheia e ajustar o volume de 0 a 100% ou silenciar só a reprodução local. Use **Esc** para sair da tela cheia.
+
+**Liderança da sala.** Clique com o botão direito no nome de um amigo para ver as ações disponíveis. O líder pode **Passar liderança** ou **Interromper transmissão**. Em salas fixas, o dono do grupo precisa estar conectado para confirmar a mudança de liderança. Em salas temporárias, passe a liderança antes de sair para manter a sala aberta.
 
 ## Trocar de grupo
 
-Clique em **‹ Início** ao lado do nome Sincro. Isso encerra a transmissão ou a reprodução, sai da sala e guarda o grupo neste computador. Em **Meus grupos**, selecione o grupo que deseja abrir. Também é possível criar outro ou usar um convite.
+Clique na **casa** na barra lateral. Isso encerra a transmissão ou a reprodução, sai da sala e guarda o grupo neste PC. Em **Seus grupos**, abra um grupo salvo. Em **Adicionar grupo**, crie outro ou use um convite.
 
-![Dois grupos salvos na tela inicial](media/grupos.png)
+![Início com os grupos Amigos e Faculdade à esquerda e as opções de criar e entrar à direita](media/grupos.png)
 
-Só um grupo do Sincro fica ativo por vez. O aplicativo reabre o último grupo ativo quando você inicia o programa. Para começar direto na lista, volte ao início antes de fechar. A lista é independente das redes do Radmin VPN. Se os amigos usam outra rede, conecte-se a ela pelo Radmin.
-
-Clique com o botão direito no nome de um amigo para ver as ações disponíveis. O líder pode **Passar liderança** ou **Interromper transmissão**. Em salas fixas, mantenha o dono do grupo conectado para confirmar uma mudança de liderança. Em salas temporárias, passe a liderança antes de sair para manter a sala aberta.
+O Sincro mantém um grupo ativo por vez e reabre o último ao iniciar. Para começar na lista, volte ao início antes de fechar. Se precisar mudar de rede, faça isso no Radmin VPN.
 
 ## Som da transmissão
 
-A imagem e o áudio são independentes. Você pode mostrar o monitor inteiro e enviar só o som do jogo. O microfone fica fora da captura.
+Imagem e áudio são independentes. Para mostrar todo o monitor enquanto conversa pelo Discord, selecione **Telas**, escolha **Tudo menos** e marque o Discord. Para transmitir apenas o som do jogo, escolha **Só um app** e selecione o jogo. O Sincro não captura o microfone.
+
+![Escolha do monitor principal em 1080p a 30 FPS com o Discord excluído do áudio](media/som.png)
 
 | Opção | O que os amigos ouvem |
 | --- | --- |
-| Sem som | Apenas vídeo. É o padrão a cada compartilhamento. |
-| PC inteiro | A saída do computador, inclusive chamadas e notificações. O próprio Sincro fica de fora. |
-| Tudo menos… | O som do PC com um aplicativo de fora. Se estiver em chamada, selecione o Discord. |
-| Só um app | Apenas o aplicativo selecionado e seus processos filhos. |
+| Sem som | Apenas vídeo. É o padrão de cada compartilhamento. |
+| PC inteiro | A saída do computador, incluindo chamadas e notificações. O próprio Sincro fica de fora. |
+| Tudo menos | O som do computador, com o aplicativo escolhido de fora. |
+| Só um app | O aplicativo escolhido e seus processos filhos. |
 
-![Configuração com dois monitores de exemplo e Discord excluído](media/som.png)
+Abra o aplicativo antes de escolher o filtro. Se ele não aparecer, clique na seta circular ao lado da lista. O filtro acompanha a árvore de processos do Windows. Ele não separa abas do navegador nem alcança processos independentes. Se houver várias instâncias principais com o mesmo nome, o áudio não inicia. Se o processo escolhido fechar, o envio de som para. Reinicie o compartilhamento para mudar a fonte.
 
-Abra o aplicativo antes de escolher o filtro. Use **Atualizar** se ele não aparecer. O filtro acompanha a árvore de processos do Windows. Ele não separa abas do navegador nem alcança um processo independente. Se houver várias instâncias principais com o mesmo nome, o áudio não inicia. Se o processo selecionado fechar, o envio de som para. Reinicie o compartilhamento para selecionar outra fonte.
+Para evitar retorno, o Sincro silencia as outras transmissões enquanto você envia som.
 
-Para evitar retorno, o Sincro silencia a reprodução das outras telas enquanto você envia som. Se o vídeo travar, experimente 720p a 30 fps. A barra de transmissão mostra a taxa de quadros codificados e a meta do perfil. A prévia local usa a imagem antes da compressão. A taxa de 60 fps depende do computador e do conteúdo. A reprodução remota também depende da rede.
+## Configurações
+
+| Aba | O que conferir |
+| --- | --- |
+| **Perfil** | Apelido, qualidade padrão, código de identificação, versão e atualizações. |
+| **Rede** | O Sincro procura o adaptador do Radmin e tenta reencontrar membros aprovados. Escolha o adaptador se houver mais de um. Se a descoberta falhar, use **Conectar por IP** com o endereço do amigo no Radmin. |
+| **Diagnóstico** | Confira os recursos H.264 disponíveis para enviar e receber vídeo. Se a transmissão travar, experimente 720p a 30 FPS. |
+
+**Salvar** aplica as alterações. **Cancelar** desfaz as edições pendentes. A escolha do adaptador de rede entra em vigor imediatamente.
+
+A prévia local mostra a imagem antes da compressão. A taxa de 60 FPS é uma meta que depende do computador e do conteúdo. A reprodução remota também depende da conexão.
 
 ## Atualizações
 
-Ao abrir, o Sincro consulta a última versão estável no GitHub. Se houver uma versão mais nova, escolha baixar, aguarde a verificação do tamanho e do SHA-256 e confirme **Instalar e reiniciar**. Encerre a transmissão e a reprodução antes de instalar. A cópia anterior fica ao lado do programa em `sincro.exe.anterior`.
+O Sincro consulta a última versão estável no GitHub ao abrir, sem exigir login. Para consultar manualmente, abra **Configurações → Perfil → Verificar atualizações**.
 
-O repositório é público. O Sincro consulta o GitHub com o curl do Windows, sem exigir login. O executável desta versão não tem assinatura digital de editor.
+Encerre a transmissão e a reprodução, baixe a versão oferecida e aguarde a verificação do tamanho e do SHA-256. Clique em **Instalar e reiniciar**. A cópia anterior fica ao lado do programa em `sincro.exe.anterior`. O executável ainda não tem assinatura digital de editor.
 
 ## Desenvolvimento
 
-Aplicativo nativo em Rust com egui, Windows Graphics Capture, H.264 via Media Foundation, WASAPI e transporte QUIC autenticado entre os PCs. As telas acima usam dados de demonstração. Os testes locais de rede e vídeo sintético não medem a experiência entre dois PCs.
+Aplicativo nativo em Rust com egui, Windows Graphics Capture, H.264 via Media Foundation, WASAPI e transporte QUIC autenticado entre os PCs. As capturas deste guia usam dados de demonstração.
 
-No Windows 11 x64, com Rust estável MSVC, ferramentas de compilação C++ e Windows SDK, execute na raiz do projeto:
+No Windows 11 x64, com Rust estável MSVC, ferramentas de compilação C++ e Windows SDK, execute na raiz do projeto
 
 ```powershell
 cargo fmt --all -- --check
@@ -72,14 +98,15 @@ cargo test --workspace
 
 ### Publicar uma versão
 
-Altere `workspace.package.version` no Cargo.toml, rode `cargo check --workspace` para atualizar o Cargo.lock e repita os testes e a compilação acima. Envie o commit para a branch principal. Para publicar, por exemplo, a versão 0.1.2 a partir desse commit:
+Altere `workspace.package.version` no Cargo.toml, execute `cargo check --workspace` para atualizar o Cargo.lock e repita as verificações e a compilação acima. Envie o commit para a branch principal e publique os arquivos de `dist` referentes a esse commit.
 
 ```powershell
-gh release create v0.1.2 .\dist\sincro.exe .\dist\Sincro-0.1.2-win64.zip --target (git rev-parse HEAD) --title "Sincro 0.1.2" --generate-notes --latest
+$version = ((cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json).packages | Where-Object name -eq "sincro-app").version
+gh release create "v$version" .\dist\sincro.exe ".\dist\Sincro-$version-win64.zip" --target (git rev-parse HEAD) --title "Sincro $version" --generate-notes --latest
 ```
 
-O anexo precisa se chamar **sincro.exe**. Rascunhos e pré-lançamentos ficam fora da verificação automática.
+O atualizador procura o anexo **sincro.exe**. Rascunhos e pré-lançamentos ficam fora da verificação automática.
 
-## Licença
+## Licenças
 
-Você pode usar o Sincro sob a [licença MIT](LICENSE-MIT) ou a [licença Apache 2.0](LICENSE-APACHE), à sua escolha.
+O código do Sincro está disponível sob a [licença MIT](LICENSE-MIT) ou a [licença Apache 2.0](LICENSE-APACHE), à sua escolha. As fontes [Baloo 2](crates/sincro-app/assets/fontes/OFL-Baloo2.txt) e [Nunito](crates/sincro-app/assets/fontes/OFL-Nunito.txt) usam a SIL Open Font License 1.1.

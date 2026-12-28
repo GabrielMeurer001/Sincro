@@ -1,6 +1,5 @@
 use egui::{
-    Align2, Color32, ColorImage, FontId, Rect, Response, Sense, TextureHandle, TextureOptions,
-    pos2, vec2,
+    Align2, Color32, ColorImage, FontId, Rect, Response, Sense, TextureHandle, TextureOptions, vec2,
 };
 use std::sync::{Arc, Mutex};
 
@@ -84,23 +83,24 @@ impl VideoView {
         let area = ui.available_rect_before_wrap();
         let response = ui.allocate_rect(area, Sense::click());
         let painter = ui.painter_at(area);
-        painter.rect_filled(area, 6.0, Color32::from_rgb(12, 13, 16));
+        painter.rect_filled(area, 26, crate::style::PANEL);
 
         if let Some(tex) = &self.texture {
             let size = tex.size_vec2();
             if size.x > 0.0 && size.y > 0.0 {
                 let scale = (area.width() / size.x).min(area.height() / size.y);
                 let rect = Rect::from_center_size(area.center(), size * scale);
-                let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
-                painter.image(tex.id(), rect, uv, Color32::WHITE);
+                egui::Image::new((tex.id(), rect.size()))
+                    .corner_radius(12)
+                    .paint_at(ui, rect);
             }
         } else {
             painter.text(
                 area.center(),
                 Align2::CENTER_CENTER,
                 "Aguardando quadros de vídeo...",
-                FontId::proportional(15.0),
-                Color32::from_rgb(160, 165, 178),
+                FontId::proportional(16.0),
+                crate::style::MUTED,
             );
         }
 
@@ -110,9 +110,9 @@ impl VideoView {
                 FontId::monospace(12.0),
                 Color32::from_rgb(242, 244, 248),
             );
-            let pos = area.left_top() + vec2(10.0, 10.0);
+            let pos = area.left_top() + vec2(22.0, 18.0);
             let bg = Rect::from_min_size(pos, galley.size()).expand2(vec2(8.0, 4.0));
-            painter.rect_filled(bg, 4.0, Color32::from_black_alpha(185));
+            painter.rect_filled(bg, 9, Color32::from_black_alpha(185));
             painter.galley(pos, galley, Color32::WHITE);
         }
 

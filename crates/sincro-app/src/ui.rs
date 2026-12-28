@@ -1,24 +1,23 @@
 use crate::runtime::AppController;
+use crate::style::{
+    self, Dialog, Face, Icon, Lead, Look, Reply, button, check, field, heading, icon_button, info,
+    menu_item, muted, option, row, strong, tabs,
+};
 use crate::video_view::VideoView;
 use egui::{
-    Color32, CornerRadius, FontId, Frame, Margin, RichText, ScrollArea, Stroke, TextEdit, Vec2,
-    ViewportCommand,
+    Align, Color32, Frame, Label, Layout, Margin, RichText, ScrollArea, Stroke, Vec2, vec2,
 };
-use sincro_core::{AppPhase, PeerStatus, ViewPhase};
-use sincro_protocol::{InviteToken, RoomId, VideoPreset};
+use sincro_core::{AppPhase, AppSettings, PeerStatus, ViewPhase};
+use sincro_protocol::{InviteToken, PeerId, RoomId, RoomKind, VideoPreset};
 use sincro_win::{SourceKind, VpnState};
 use std::time::Duration;
 
-const BG_CANVAS: Color32 = Color32::from_rgb(16, 14, 24);
-const BG_SIDEBAR: Color32 = Color32::from_rgb(24, 20, 33);
-const BG_SURFACE: Color32 = Color32::from_rgb(45, 38, 60);
-const BORDER_SUBTLE: Color32 = Color32::from_rgb(65, 55, 80);
-const PEACH: Color32 = Color32::from_rgb(255, 163, 131);
-const ACCENT_WINE: Color32 = Color32::from_rgb(159, 28, 68);
-const STATUS_OK: Color32 = Color32::from_rgb(103, 226, 178);
-const STATUS_WARN: Color32 = Color32::from_rgb(232, 179, 68);
-const TEXT_PRIMARY: Color32 = Color32::from_rgb(242, 244, 248);
-const TEXT_MUTED: Color32 = Color32::from_rgb(194, 186, 209);
+const PRESETS: [VideoPreset; 4] = [
+    VideoPreset::Economico,
+    VideoPreset::Leve,
+    VideoPreset::Padrao,
+    VideoPreset::Fluido,
+];
 
 #[derive(Clone, Copy, PartialEq)]
 enum SoundMode {
@@ -34,34 +33,15 @@ enum Entry {
     Join,
 }
 
-fn option_button(text: &str, selected: bool) -> egui::Button<'static> {
-    egui::Button::new(heading(text, 16.).color(if selected { PEACH } else { TEXT_PRIMARY }))
-        .corner_radius(12)
-        .fill(if selected {
-            Color32::from_rgb(66, 42, 49)
-        } else {
-            BG_SURFACE
-        })
-        .stroke(Stroke::new(
-            1_f32,
-            if selected { PEACH } else { BORDER_SUBTLE },
-        ))
-}
-
-fn artwork(ctx: &egui::Context, name: &str, bytes: &[u8]) -> egui::TextureHandle {
-    let icon = eframe::icon_data::from_png_bytes(bytes).expect("PNG incorporado ao Sincro");
-    let image = egui::ColorImage::from_rgba_unmultiplied(
-        [icon.width as usize, icon.height as usize],
-        &icon.rgba,
-    );
-    ctx.load_texture(name, image, egui::TextureOptions::LINEAR)
+#[derive(Clone, Copy, PartialEq)]
+enum Tab {
+    Profile,
+    Network,
+    Diagnostics,
 }
 
 pub struct SincroApp {
     logo: egui::TextureHandle,
-    profile: egui::TextureHandle,
-    group: egui::TextureHandle,
-    ticket: egui::TextureHandle,
     landscape: Option<egui::TextureHandle>,
     ctrl: AppController,
     updater: crate::update::Updater,
@@ -74,11 +54,12 @@ pub struct SincroApp {
     onboarding_invite_text: String,
     entry: Option<Entry>,
 
-    show_settings: bool,
+    /// Ajustes como estavam ao abrir a janela, para desfazer no "Cancelar".
+    settings_before: Option<AppSettings>,
+    settings_tab: Tab,
     show_invite_modal: bool,
     show_share_modal: bool,
-    show_create_temp_modal: bool,
-    show_create_fixed_modal: bool,
+    new_room: Option<RoomKind>,
     rename_room_target: Option<(RoomId, String)>,
 
     new_room_name: String,
@@ -100,7 +81,7 @@ impl SincroApp {
     }
 
     pub fn new(cc: &eframe::CreationContext<'_>, ctrl: AppController) -> Self {
-        apply_theme(&cc.egui_ctx);
+        style::apply(&cc.egui_ctx);
         let onboarding_nick = ctrl.settings.nickname.clone();
         let share_preset = ctrl.settings.default_preset;
         let radmin_path_input = ctrl.settings.radmin_custom_path.clone().unwrap_or_default();
@@ -110,31 +91,20 @@ impl SincroApp {
             video_view: VideoView::default(),
             fullscreen: false,
             onboarding_nick,
-            onboarding_group_name: "Amigos".into(),
+            onboarding_group_name: String::new(),
             onboarding_invite_text: String::new(),
             entry: None,
-            logo: artwork(
+            logo: style::load_png(
                 &cc.egui_ctx,
                 "logo",
                 include_bytes!("../assets/eclipse.png"),
             ),
-            profile: artwork(
-                &cc.egui_ctx,
-                "perfil",
-                include_bytes!("../assets/perfil.png"),
-            ),
-            group: artwork(&cc.egui_ctx, "grupo", include_bytes!("../assets/grupo.png")),
-            ticket: artwork(
-                &cc.egui_ctx,
-                "convite",
-                include_bytes!("../assets/convite.png"),
-            ),
             landscape: None,
-            show_settings: false,
+            settings_before: None,
+            settings_tab: Tab::Profile,
             show_invite_modal: false,
             show_share_modal: false,
-            show_create_temp_modal: false,
-            show_create_fixed_modal: false,
+            new_room: None,
             rename_room_target: None,
             new_room_name: String::new(),
             manual_ip_input: String::new(),
@@ -149,901 +119,962 @@ impl SincroApp {
         }
     }
 
-    fn render_top_bar(&mut self, ctx: &egui::Context) {
-        egui::TopBottomPanel::top("top_bar")
+    /// Você é sempre o urso. Cada amigo recebe um bichinho fixo pelo código dele.
+    fn face_of(&self, id: PeerId) -> Face {
+        if id == self.ctrl.core.local_peer_id {
+            Face::Bear
+        } else {
+            Face::of(&id.0)
+        }
+    }
+
+    fn vpn_ready(&self) -> bool {
+        matches!(
+            self.ctrl.vpn_state,
+            VpnState::PeerConnected | VpnState::AdapterReady
+        )
+    }
+
+    fn open_settings(&mut self, tab: Tab) {
+        self.settings_before = Some(self.ctrl.settings.clone());
+        self.settings_tab = tab;
+    }
+
+    fn go_home(&mut self) {
+        self.ctrl.home();
+        self.video_view.clear();
+        self.show_invite_modal = false;
+        self.show_share_modal = false;
+        self.new_room = None;
+        self.rename_room_target = None;
+        self.onboarding_invite_text.clear();
+        self.onboarding_nick = self.ctrl.settings.nickname.clone();
+    }
+
+    fn render_rail(&mut self, ctx: &egui::Context) {
+        egui::SidePanel::left("trilho")
+            .exact_width(78.)
+            .resizable(false)
+            .show_separator_line(false)
             .frame(
                 Frame::NONE
-                    .fill(BG_SIDEBAR)
-                    .inner_margin(Margin::symmetric(26, 14)),
+                    .fill(style::BG)
+                    .inner_margin(Margin::symmetric(16, 20)),
             )
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.image((self.logo.id(), Vec2::splat(39.)));
-                    ui.label(
-                        RichText::new("Sincro")
-                            .family(egui::FontFamily::Name("heading".into()))
-                            .size(27.)
-                            .strong(),
-                    );
-                    if self.ctrl.core.manifest.is_some()
-                        && ui
-                            .button("‹  Início")
-                            .on_hover_text("Encerra a transmissão e volta aos seus grupos")
-                            .clicked()
+                ui.vertical_centered(|ui| {
+                    ui.spacing_mut().item_spacing.y = 8.;
+                    ui.image((self.logo.id(), Vec2::splat(40.)));
+                    ui.add_space(14.);
+                    let in_group = self.ctrl.core.manifest.is_some();
+                    let home = if in_group {
+                        "Início: encerra a transmissão e volta aos seus grupos"
+                    } else {
+                        "Início"
+                    };
+                    if style::rail_item(ui, Icon::Home, home, !in_group, false).clicked()
+                        && in_group
                     {
-                        self.ctrl.home();
-                        self.video_view.clear();
-                        self.show_invite_modal = false;
-                        self.show_share_modal = false;
-                        self.show_create_temp_modal = false;
-                        self.show_create_fixed_modal = false;
-                        self.rename_room_target = None;
-                        self.onboarding_invite_text.clear();
-                        self.onboarding_nick = self.ctrl.settings.nickname.clone();
+                        self.go_home();
                     }
-                    let ready = matches!(
-                        self.ctrl.vpn_state,
-                        VpnState::PeerConnected | VpnState::AdapterReady
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .add(egui::Button::new("Configurações").frame(false))
+                    if in_group {
+                        style::rail_item(ui, Icon::Hash, "Salas", true, false);
+                        if style::rail_item(ui, Icon::Users, "Convite e membros", false, false)
                             .clicked()
-                        {
-                            self.show_settings = !self.show_settings;
-                        }
-                        if self.ctrl.core.manifest.is_some()
-                            && ui.button("Convite e membros").clicked()
                         {
                             self.show_invite_modal = true;
                         }
-                        let label = if ready {
-                            "•  VPN ativa"
-                        } else {
-                            "•  Verificar VPN"
-                        };
-                        if ui
-                            .add(
-                                egui::Button::new(RichText::new(label).color(if ready {
-                                    STATUS_OK
-                                } else {
-                                    STATUS_WARN
-                                }))
-                                .frame(false),
-                            )
-                            .on_hover_text(self.ctrl.vpn_state.label_pt())
-                            .clicked()
+                    }
+                    ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
+                        let warn = !self.vpn_ready();
+                        if style::rail_item(ui, Icon::Gear, "Configurações", false, warn).clicked()
                         {
-                            self.ctrl.refresh_vpn();
-                            self.show_settings = true;
+                            self.open_settings(Tab::Profile);
                         }
                     });
                 });
             });
     }
 
-    fn render_onboarding(&mut self, ctx: &egui::Context) {
-        let compact = (!self.ctrl.saved_groups.is_empty() && ctx.screen_rect().height() < 790.)
-            || ctx.screen_rect().height() < 630.
-            || ctx.screen_rect().width() < 900.;
-        let margin = if compact { 20 } else { 44 };
-        egui::CentralPanel::default()
-            .frame(Frame::NONE.fill(BG_CANVAS).inner_margin(Margin::symmetric(margin,16)))
-            .show(ctx, |ui| {
-                ScrollArea::vertical().show(ui, |ui| {
-                    let height=ui.available_height();
-                    ui.add_space(if compact {0.} else {(height*0.06).min(52.)});
-                    let nickname=self.ctrl.core.local_nickname.clone();let nick=nickname.trim();
-                    ui.add(egui::Label::new(RichText::new(format!("Oi, {nick}.")).family(egui::FontFamily::Name("heading".into())).size(if compact {30.}else{43.}).strong()).truncate());
-                    let info=if self.ctrl.active_adapter.is_some() {"Crie seu grupo ou entre com um convite dos seus amigos."} else {"Confira o Radmin VPN nas configurações para se conectar aos amigos."};
-                    ui.label(RichText::new(info).size(if compact {15.}else{18.}).color(TEXT_MUTED));
-                    if let Some(warn)=&self.ctrl.config_warning {ui.colored_label(STATUS_WARN,warn);}
-                    ui.add_space(if compact {10.}else{32.});
-                    if !self.ctrl.saved_groups.is_empty(){
-                        ui.label(heading("Meus grupos",19.));
-                        ui.add_space(4.);
-                        let mut selected=None;
-                        ui.horizontal_wrapped(|ui|{
-                            for (idx,group) in self.ctrl.saved_groups.iter().enumerate(){
-                                let text=format!("{}    ›",group.body.group_name);
-                                if ui.add_sized([182.,46.],option_button(&text,false).truncate()).on_hover_text(format!("{} · {}",group.body.group_name,group.body.group_id)).clicked(){selected=Some(idx);}
-                            }
-                        });
-                        if let Some(idx)=selected{self.ctrl.open_saved(idx);}
-                        ui.add_space(18.);
+    fn vpn_status(&mut self, ui: &mut egui::Ui) {
+        let (label, color) = if self.vpn_ready() {
+            ("•  VPN ativa", style::MINT)
+        } else {
+            ("•  Verificar VPN", style::WARN)
+        };
+        let text = strong(label, 14.5).color(color);
+        if ui
+            .add(egui::Button::new(text).frame(false))
+            .on_hover_text(self.ctrl.vpn_state.label_pt())
+            .clicked()
+        {
+            self.ctrl.refresh_vpn();
+            self.open_settings(Tab::Network);
+        }
+    }
+
+    fn config_warning(&mut self, ui: &mut egui::Ui) {
+        let Some(warn) = self.ctrl.config_warning.clone() else {
+            return;
+        };
+        info(ui, style::WARN, |ui| {
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if icon_button(ui, Look::Ghost, Icon::Close, "Fechar aviso", 30.).clicked() {
+                        self.ctrl.config_warning = None;
                     }
-                    if self.ctrl.pending_invite_sent.is_some() && ui.button("Cancelar solicitação").clicked(){self.ctrl.home();}
-                    ui.spacing_mut().item_spacing.x=if compact {14.} else {24.};
-                    ui.columns(2, |cols| {
-                        let choices = [
-                            (Entry::Create,&self.group,"Criar um grupo","Escolha um nome e convide seus amigos.","Criar grupo",Color32::from_rgb(53,33,44),PEACH),
-                            (Entry::Join,&self.ticket,"Entrar com convite","Cole o código que você recebeu.","Usar convite",Color32::from_rgb(40,32,63),Color32::from_rgb(199,175,255))
-                        ];
-                        for (ui,(entry,art,title,description,action,fill,tint)) in cols.iter_mut().zip(choices) {
-                            let card=Frame::NONE.fill(fill).corner_radius(23).inner_margin(Margin::same(if compact {14}else{25}))
-                            .stroke(Stroke::new(1_f32,tint.gamma_multiply(0.32)))
-                            .show(ui,|ui|{
-                                ui.vertical_centered(|ui|{
-                                    let h=if compact {78.}else{(height*0.235).clamp(110.,180.).min(ui.available_width()*150./370.)};
-                                    ui.image((art.id(),Vec2::new(h*370./150.,h)));
-                                    ui.add_space(if compact {0.}else{9.});
-                                    ui.label(RichText::new(title).family(egui::FontFamily::Name("heading".into())).size(if compact {23.} else {30.}).strong());
-                                    ui.label(RichText::new(description).size(if compact {14.}else{16.}).color(TEXT_MUTED));
-                                    ui.add_space(if compact {8.}else{27.});
-                                    let width=(ui.available_width()*0.78).min(330.);
-                                    if ui.add_sized([width,if compact {39.}else{48.}],egui::Button::new(RichText::new(action).family(egui::FontFamily::Name("heading".into())).color(BG_CANVAS).size(17.).strong()).fill(tint).corner_radius(24)).clicked(){
-                                        self.entry=Some(entry);
-                                    }
-                                });
-                            });
-                            if card.response.interact(egui::Sense::click()).clicked(){self.entry=Some(entry);}
-                        }
+                    ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                        ui.label(RichText::new(warn).color(style::WARN));
                     });
-                    ui.add_space(if compact {10.}else{30.});
-                    ui.spacing_mut().item_spacing.x=10.;
-                    ui.horizontal(|ui|{
-                        ui.image((self.profile.id(),Vec2::splat(32.)));
-                        ui.add(egui::Label::new(RichText::new(nick).size(16.)).truncate());
-                        if ui.add(egui::Button::new(RichText::new("Editar perfil").color(PEACH)).frame(false)).clicked(){self.show_settings=true;}
-                        if !compact {
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
-                                ui.colored_label(TEXT_MUTED,"Você só transmite depois de escolher e confirmar uma tela.");
-                            });
-                        }
+                })
+            });
+        });
+        ui.add_space(12.);
+    }
+
+    fn render_onboarding(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::bottom("inicio_rodape")
+            .show_separator_line(false)
+            .frame(
+                Frame::NONE
+                    .fill(style::BG)
+                    .inner_margin(Margin::symmetric(30, 20)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    self.vpn_status(ui);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let text = if self.ctrl.active_adapter.is_some() {
+                            "Você só transmite depois de escolher e confirmar uma tela."
+                        } else {
+                            "Abra o Radmin VPN para se conectar aos amigos."
+                        };
+                        ui.add(Label::new(muted(text, 14.5)).truncate());
                     });
                 });
             });
-        if let Some(entry) = self.entry {
-            let response = egui::Modal::new(egui::Id::new("entrada"))
-                .frame(
-                    Frame::window(&ctx.style())
-                        .inner_margin(22)
-                        .corner_radius(18),
-                )
-                .show(ctx, |ui| {
-                    ui.set_width(418.);
-                    ui.heading(if entry == Entry::Join {
-                        "Entrar com convite"
-                    } else {
-                        "Criar um grupo"
-                    });
-                    ui.label("Seu apelido local:");
-                    ui.add(
-                        TextEdit::singleline(&mut self.onboarding_nick)
-                            .desired_width(f32::INFINITY)
-                            .hint_text("Ex.: Gabriel"),
-                    );
-                    ui.label(
-                        RichText::new(format!(
-                            "Fingerprint local: {}",
-                            self.ctrl.core.local_peer_id.fingerprint()
-                        ))
-                        .monospace()
-                        .size(11.5)
-                        .color(TEXT_MUTED),
-                    );
-                    ui.add_space(10.0);
+        egui::CentralPanel::default()
+            .frame(Frame::NONE.fill(style::BG).inner_margin(Margin {
+                left: 30,
+                right: 30,
+                top: 36,
+                bottom: 0,
+            }))
+            .show(ctx, |ui| {
+                ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| self.onboarding_content(ui));
+            });
+        self.entry_dialog(ctx);
+    }
 
-                    if entry == Entry::Create {
-                        ui.label("Nome do grupo:");
-                        ui.add(
-                            TextEdit::singleline(&mut self.onboarding_group_name)
-                                .desired_width(f32::INFINITY)
-                                .hint_text("Ex.: Amigos"),
-                        );
-                        ui.label(
-                            RichText::new(
-                                "Salas fixas criadas inicialmente: Geral, Jogos e Desenvolvimento.",
-                            )
-                            .size(12.0)
-                            .color(TEXT_MUTED),
-                        );
-                        ui.add_space(8.0);
-                        if primary_button(ui, "Criar grupo e entrar").clicked() {
-                            let g = self.onboarding_group_name.clone();
-                            let n = self.onboarding_nick.clone();
-                            self.ctrl.create_group(&g, &n);
+    fn onboarding_content(&mut self, ui: &mut egui::Ui) {
+        let nick = self.ctrl.core.local_nickname.trim().to_string();
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 20.;
+            style::face(ui, Face::Bear, 80.);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 0.;
+                ui.add(Label::new(heading(format!("Oi, {nick}!"), 42.)).truncate());
+                let edit = strong("Editar perfil", 15.).color(style::PEACH).underline();
+                if ui.add(egui::Button::new(edit).frame(false)).clicked() {
+                    self.open_settings(Tab::Profile);
+                }
+            });
+        });
+        ui.add_space(30.);
+        self.config_warning(ui);
+        if let Some(invite) = &self.ctrl.pending_invite_sent {
+            let group = invite.group_name.clone();
+            info(ui, style::LILAC, |ui| {
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if button(ui, Look::Soft, None, "Cancelar pedido", 40.).clicked() {
+                            self.ctrl.home();
                         }
-                    } else {
-                        ui.label("Cole o convite (SINCRO1:...):");
-                        ui.add(
-                            TextEdit::multiline(&mut self.onboarding_invite_text)
-                                .desired_rows(3)
-                                .desired_width(f32::INFINITY),
-                        );
-                        if let Ok(preview) =
-                            InviteToken::decode_string(&self.onboarding_invite_text)
-                        {
-                            ui.label(
-                                RichText::new(format!(
-                                    "Grupo: {} · IP inicial: {}",
-                                    preview.group_name, preview.bootstrap_addr
-                                ))
-                                .color(STATUS_OK)
-                                .size(12.5),
-                            );
-                            ui.label(
-                                RichText::new(format!(
-                                    "Confira o fingerprint do proprietário com seu amigo: {}",
-                                    preview.owner_id.fingerprint()
-                                ))
-                                .monospace()
-                                .size(11.5)
-                                .color(STATUS_WARN),
-                            );
+                        ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                            let title = strong(format!("Pedido enviado para {group}"), 16.);
+                            ui.add(Label::new(title).truncate());
+                            ui.label(muted("Falta quem convidou você aprovar.", 14.5));
+                        });
+                    })
+                });
+            });
+            ui.add_space(20.);
+        }
+        ui.spacing_mut().item_spacing = vec2(28., 12.);
+        if ui.available_width() < 560. {
+            self.saved_groups(ui);
+            ui.add_space(14.);
+            self.add_group(ui);
+        } else {
+            ui.columns(2, |cols| {
+                self.saved_groups(&mut cols[0]);
+                self.add_group(&mut cols[1]);
+            });
+        }
+    }
+
+    fn saved_groups(&mut self, ui: &mut egui::Ui) {
+        ui.label(strong("Seus grupos", 16.).color(style::MUTED));
+        let mut selected = None;
+        for (idx, group) in self.ctrl.saved_groups.iter().enumerate() {
+            let face = Face::nth(idx);
+            if style::line(ui, Lead::Face(face), &group.body.group_name, "").clicked() {
+                selected = Some(idx);
+            }
+        }
+        if self.ctrl.saved_groups.is_empty() {
+            Frame::NONE
+                .fill(style::PANEL)
+                .corner_radius(24)
+                .inner_margin(24)
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(strong("Nenhum grupo por aqui", 17.));
+                    ui.label(muted("Crie um ou use um convite.", 15.));
+                });
+        }
+        if let Some(idx) = selected {
+            self.ctrl.open_saved(idx);
+        }
+    }
+
+    fn add_group(&mut self, ui: &mut egui::Ui) {
+        ui.label(strong("Adicionar grupo", 16.).color(style::MUTED));
+        let create = Lead::Tile(Icon::Plus, style::PEACH);
+        if style::line(ui, create, "Criar um grupo", "Escolha um nome e convide.").clicked() {
+            self.entry = Some(Entry::Create);
+        }
+        let join = Lead::Tile(Icon::Ticket, style::LILAC);
+        if style::line(ui, join, "Entrar com convite", "Cole o código que recebeu.").clicked() {
+            self.entry = Some(Entry::Join);
+        }
+    }
+
+    fn entry_dialog(&mut self, ctx: &egui::Context) {
+        let Some(entry) = self.entry else {
+            return;
+        };
+        let has_nick = !self.onboarding_nick.trim().is_empty();
+        let reply = if entry == Entry::Create {
+            let ready = has_nick && !self.onboarding_group_name.trim().is_empty();
+            Dialog {
+                id: "criar",
+                title: "Criar um grupo",
+                detail: "Dê um nome e chame seus amigos depois.",
+                color: style::PEACH,
+                faces: &[Face::Cat, Face::Ghost, Face::Bear],
+                cancel: "Cancelar",
+                action: Some(("Criar grupo e entrar", ready)),
+            }
+            .show(ctx, |ui| {
+                row(ui, "Nome do grupo", "", |ui| {
+                    style::first_field(ui, &mut self.onboarding_group_name, "Ex.: Amigos");
+                });
+                row(ui, "Seu apelido", "", |ui| {
+                    ui.add(field(&mut self.onboarding_nick, "Ex.: Gabriel"));
+                    ui.label(muted("É assim que seus amigos vão ver você.", 14.));
+                });
+                row(ui, "Salas prontas", "", |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        for name in ["Geral", "Jogos", "Desenvolvimento"] {
+                            Frame::NONE
+                                .fill(style::SURFACE)
+                                .corner_radius(12)
+                                .inner_margin(Margin::symmetric(12, 7))
+                                .show(ui, |ui| ui.label(strong(format!("# {name}"), 14.)));
                         }
-                        ui.add_space(8.0);
-                        if primary_button(ui, "Solicitar entrada no grupo").clicked() {
-                            let inv = self.onboarding_invite_text.clone();
-                            let nick = self.onboarding_nick.clone();
-                            self.ctrl.join_with_invite(&inv, &nick);
-                            self.entry = None;
-                        }
-                    }
-                    if ui.button("Voltar").clicked() {
-                        self.entry = None;
+                    });
+                    ui.label(muted("Você pode mudar as salas depois.", 14.));
+                });
+            })
+        } else {
+            let text = self.onboarding_invite_text.trim();
+            let empty = text.is_empty();
+            let invite = InviteToken::decode_string(text).ok();
+            Dialog {
+                id: "entrar",
+                title: "Entrar com convite",
+                detail: "Cole o código que seu amigo mandou.",
+                color: style::LILAC,
+                faces: &[Face::Ghost],
+                cancel: "Cancelar",
+                action: Some(("Pedir para entrar", has_nick && invite.is_some())),
+            }
+            .show(ctx, |ui| {
+                row(ui, "Código do convite", "", |ui| {
+                    style::code_field(ui, &mut self.onboarding_invite_text, 3);
+                    if !empty && invite.is_none() {
+                        let text = "Este código está incompleto ou não é um convite do Sincro.";
+                        ui.label(muted(text, 14.).color(style::DANGER));
                     }
                 });
-            if response.should_close() || self.ctrl.core.manifest.is_some() {
+                if let Some(invite) = &invite {
+                    row(ui, "Convite de", "", |ui| {
+                        info(ui, style::MINT, |ui| {
+                            ui.add(Label::new(strong(&invite.group_name, 15.5)).truncate());
+                            ui.label(muted("Confira este código com quem convidou:", 14.));
+                            let code = RichText::new(invite.owner_id.fingerprint());
+                            ui.label(code.monospace().size(13.).color(style::WARN));
+                            let address = format!("Endereço na VPN: {}", invite.bootstrap_addr);
+                            ui.label(muted(address, 13.));
+                        });
+                    });
+                }
+                row(ui, "Seu apelido", "", |ui| {
+                    ui.add(field(&mut self.onboarding_nick, "Ex.: Gabriel"));
+                });
+                row(ui, "Seu código", "", |ui| {
+                    ui.add_space(3.);
+                    let code = RichText::new(self.ctrl.core.local_peer_id.fingerprint());
+                    ui.label(code.monospace().size(13.).color(style::WARN));
+                    ui.label(muted("Quem convidou confere antes de aprovar.", 14.));
+                });
+            })
+        };
+        match reply {
+            Reply::Stay => {}
+            Reply::Close => self.entry = None,
+            Reply::Confirm if entry == Entry::Create => {
+                let group = self.onboarding_group_name.clone();
+                let nick = self.onboarding_nick.clone();
+                self.ctrl.create_group(&group, &nick);
+            }
+            Reply::Confirm => {
+                let invite = self.onboarding_invite_text.trim().to_string();
+                let nick = self.onboarding_nick.clone();
+                self.ctrl.join_with_invite(&invite, &nick);
                 self.entry = None;
             }
+        }
+        if self.ctrl.core.manifest.is_some() {
+            self.entry = None;
         }
     }
 
     fn render_sidebar(&mut self, ctx: &egui::Context) {
         egui::SidePanel::left("sidebar")
-            .exact_width((ctx.screen_rect().width() * 0.245).clamp(218., 280.))
+            .exact_width(236.)
             .resizable(false)
-            .frame(
-                Frame::NONE
-                    .fill(BG_SIDEBAR)
-                    .inner_margin(Margin::same(17))
-                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE)),
-            )
+            .show_separator_line(false)
+            .frame(Frame::NONE.fill(style::BG).inner_margin(Margin {
+                left: 4,
+                right: 8,
+                top: 20,
+                bottom: 12,
+            }))
             .show(ctx, |ui| {
-                ScrollArea::vertical().show(ui, |ui| {
-                    if let Some(group) = &self.ctrl.core.manifest {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(&group.body.group_name)
-                                    .family(egui::FontFamily::Name("heading".into()))
-                                    .size(23.)
-                                    .strong(),
-                            )
-                            .truncate(),
-                        );
-                        ui.add_space(19.);
-                    }
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("SALAS").strong().color(TEXT_MUTED).size(12.5));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if self.ctrl.core.is_owner()
-                                && ui
-                                    .small_button("+")
-                                    .on_hover_text("Criar sala fixa")
-                                    .clicked()
-                            {
-                                self.new_room_name.clear();
-                                self.show_create_fixed_modal = true;
-                            }
-                        });
+                ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 4.;
+                        if let Some(group) = &self.ctrl.core.manifest {
+                            ui.horizontal(|ui| {
+                                ui.add_space(12.);
+                                ui.add(Label::new(heading(&group.body.group_name, 26.)).truncate());
+                            });
+                            ui.add_space(12.);
+                        }
+                        self.applicants(ui);
+                        self.rooms(ui);
+                        ui.add_space(18.);
+                        self.friends(ui);
                     });
-                    ui.add_space(4.0);
-
-                    let fixed_rooms = self
-                        .ctrl
-                        .core
-                        .manifest
-                        .as_ref()
-                        .map(|m| m.body.fixed_rooms.clone())
-                        .unwrap_or_default();
-                    for room in fixed_rooms {
-                        let active = self.ctrl.core.active_room == Some(room.room_id);
-                        let count = self.ctrl.room_participant_count(room.room_id);
-                        let label = if count > 0 {
-                            format!("{} · {count}", room.name)
-                        } else {
-                            room.name.clone()
-                        };
-                        ui.horizontal(|ui| {
-                            let owner = self.ctrl.core.is_owner();
-                            let width = ui.available_width() - if owner { 50. } else { 0. };
-                            let color = if active { PEACH } else { TEXT_PRIMARY };
-                            if ui
-                                .add_sized(
-                                    [width, 40.],
-                                    egui::Button::new(
-                                        RichText::new(format!("#   {label}"))
-                                            .color(color)
-                                            .size(16.),
-                                    )
-                                    .truncate()
-                                    .fill(if active {
-                                        Color32::from_rgb(63, 42, 56)
-                                    } else {
-                                        BG_SIDEBAR
-                                    })
-                                    .corner_radius(10),
-                                )
-                                .clicked()
-                                && !active
-                            {
-                                self.ctrl.join_room(room.room_id);
-                            }
-                            if owner {
-                                ui.menu_button("•••", |ui| {
-                                    if ui.button("Renomear sala").clicked() {
-                                        self.rename_room_target =
-                                            Some((room.room_id, room.name.clone()));
-                                        ui.close_menu();
-                                    }
-                                    if ui.button("Excluir sala").clicked() {
-                                        self.ctrl.delete_fixed_room(room.room_id);
-                                        ui.close_menu();
-                                    }
-                                });
-                            }
-                        });
-                    }
-
-                    ui.add_space(12.0);
-                    ui.separator();
-                    ui.add_space(8.0);
-
-                    // Temporary rooms
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("TEMPORÁRIAS")
-                                .strong()
-                                .color(TEXT_MUTED)
-                                .size(12.5),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .small_button("+")
-                                .on_hover_text("Criar sala temporária")
-                                .clicked()
-                            {
-                                self.new_room_name.clear();
-                                self.show_create_temp_modal = true;
-                            }
-                        });
-                    });
-                    ui.add_space(4.0);
-                    let temp_rooms: Vec<_> = self
-                        .ctrl
-                        .core
-                        .temp_rooms
-                        .values()
-                        .map(|t| t.definition.clone())
-                        .collect();
-                    if temp_rooms.is_empty() {
-                        ui.label(
-                            RichText::new("Nenhuma sala temporária ativa")
-                                .size(12.0)
-                                .color(TEXT_MUTED),
-                        );
-                    } else {
-                        for room in temp_rooms {
-                            let active = self.ctrl.core.active_room == Some(room.room_id);
-                            let count = self.ctrl.room_participant_count(room.room_id);
-                            let label = format!("{} · {count}", room.name);
-                            if ui.selectable_label(active, label).clicked() && !active {
-                                self.ctrl.join_room(room.room_id);
-                            }
-                        }
-                    }
-
-                    ui.add_space(12.0);
-                    ui.separator();
-                    ui.add_space(8.0);
-
-                    // Friends presence
-                    ui.label(
-                        RichText::new("AMIGOS DO GRUPO")
-                            .strong()
-                            .color(TEXT_MUTED)
-                            .size(12.5),
-                    );
-                    ui.add_space(4.0);
-
-                    // Local user row
-                    ui.horizontal(|ui| {
-                        ui.image((self.profile.id(), Vec2::splat(32.)));
-                        ui.label(format!("{} (você)", self.ctrl.core.local_nickname));
-                        if self
-                            .ctrl
-                            .core
-                            .active_room
-                            .and_then(|id| self.ctrl.core.room(id))
-                            .is_some_and(|room| room.leader == self.ctrl.core.local_peer_id)
-                        {
-                            ui.colored_label(PEACH, "Líder");
-                        }
-                        if self.ctrl.core.active_local_stream().is_some() {
-                            ui.label(
-                                RichText::new("AO VIVO")
-                                    .color(ACCENT_WINE)
-                                    .strong()
-                                    .size(11.0),
-                            );
-                        }
-                    });
-
-                    let peers: Vec<_> = self.ctrl.core.peers.values().cloned().collect();
-
-                    let room = self
-                        .ctrl
-                        .core
-                        .active_room
-                        .and_then(|id| self.ctrl.core.room(id))
-                        .cloned();
-                    for peer in peers {
-                        let here = room
-                            .as_ref()
-                            .is_some_and(|r| self.ctrl.core.present(peer.peer_id, r.room_id));
-                        let leader = room.as_ref().map(|r| r.leader);
-                        let can_manage = here && leader == Some(self.ctrl.core.local_peer_id);
-                        let status = match peer.status {
-                            PeerStatus::Online if here => "Nesta sala",
-                            PeerStatus::Online => "Online",
-                            PeerStatus::Suspect => "Reconectando",
-                            _ => "Offline",
-                        };
-                        let color = if here { STATUS_OK } else { TEXT_MUTED };
-                        let role = if leader == Some(peer.peer_id) {
-                            " · Líder"
-                        } else {
-                            ""
-                        };
-                        let label = format!(
-                            "•  {}{role}{}",
-                            peer.nickname,
-                            if peer.publishing.is_some() {
-                                " · Ao vivo"
-                            } else {
-                                ""
-                            }
-                        );
-                        let response = ui
-                            .add_sized(
-                                [ui.available_width(), 34.],
-                                egui::Button::new(RichText::new(label).color(color))
-                                    .truncate()
-                                    .frame(false),
-                            )
-                            .on_hover_text(format!(
-                                "{} · {status} · Botão direito para opções",
-                                peer.nickname
-                            ));
-                        response.context_menu(|ui| {
-                            ui.label(&peer.nickname);
-                            ui.colored_label(TEXT_MUTED, status);
-                            if let Some(rtt) = peer.rtt_ms {
-                                ui.label(format!("Latência de {rtt} ms"));
-                            }
-                            if ui.button("Copiar apelido").clicked() {
-                                ui.ctx().copy_text(peer.nickname.clone());
-                                ui.close_menu();
-                            }
-                            if here && let Some(stream) = &peer.publishing {
-                                if ui.button("Assistir à tela").clicked() {
-                                    self.ctrl.watch_stream(stream.stream_id);
-                                    ui.close_menu();
-                                }
-                                if can_manage && ui.button("Interromper transmissão").clicked() {
-                                    self.ctrl.cut_stream(peer.peer_id);
-                                    ui.close_menu();
-                                }
-                            }
-                            if can_manage && ui.button("Passar liderança").clicked() {
-                                self.ctrl.pass_leader(peer.peer_id);
-                                ui.close_menu();
-                            }
-                        });
-                    }
-                    if !self.ctrl.core.peers.is_empty() {
-                        ui.small("Botão direito em um amigo para ver opções.");
-                    }
-
-                    // Pending approval requests (owner only)
-                    if self.ctrl.core.is_owner() && !self.ctrl.core.pending_applicants.is_empty() {
-                        ui.add_space(12.0);
-                        ui.separator();
-                        ui.label(
-                            RichText::new("Pedidos pendentes")
-                                .strong()
-                                .color(STATUS_WARN)
-                                .size(12.5),
-                        );
-                        let apps: Vec<_> = self
-                            .ctrl
-                            .core
-                            .pending_applicants
-                            .values()
-                            .cloned()
-                            .collect();
-                        for app in apps {
-                            Frame::NONE
-                                .fill(BG_SURFACE)
-                                .corner_radius(CornerRadius::same(6))
-                                .inner_margin(Margin::same(8))
-                                .show(ui, |ui| {
-                                    ui.label(RichText::new(&app.nickname).strong());
-                                    ui.label(
-                                        RichText::new(app.peer_id.fingerprint())
-                                            .monospace()
-                                            .size(10.5)
-                                            .color(TEXT_MUTED),
-                                    );
-                                    ui.horizontal(|ui| {
-                                        if ui.button("Aprovar").clicked() {
-                                            self.ctrl.approve_applicant(app.peer_id);
-                                        }
-                                        if ui.button("Recusar").clicked() {
-                                            self.ctrl.reject_applicant(app.peer_id);
-                                        }
-                                    });
-                                });
-                        }
-                    }
-                });
             });
+    }
+
+    /// Pedidos para entrar no grupo. Só o dono vê e responde.
+    fn applicants(&mut self, ui: &mut egui::Ui) {
+        if !self.ctrl.core.is_owner() {
+            return;
+        }
+        let pending: Vec<_> = self
+            .ctrl
+            .core
+            .pending_applicants
+            .values()
+            .cloned()
+            .collect();
+        for app in pending {
+            Frame::NONE
+                .fill(style::PANEL)
+                .stroke(Stroke::new(1.5_f32, style::PEACH))
+                .corner_radius(18)
+                .inner_margin(12)
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        style::face(ui, Face::of(&app.peer_id.0), 38.);
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 0.;
+                            ui.add(Label::new(strong(&app.nickname, 15.5)).truncate());
+                            ui.label(muted("quer entrar no grupo", 13.5));
+                        });
+                    });
+                    let code = RichText::new(app.peer_id.fingerprint());
+                    ui.label(code.monospace().size(11.5).color(style::WARN))
+                        .on_hover_text("Confira este código com a pessoa antes de aprovar.");
+                    ui.add_space(4.);
+                    ui.horizontal(|ui| {
+                        if button(ui, Look::Fill(style::MINT), None, "Aprovar", 36.).clicked() {
+                            self.ctrl.approve_applicant(app.peer_id);
+                        }
+                        if button(ui, Look::Ghost, None, "Recusar", 36.).clicked() {
+                            self.ctrl.reject_applicant(app.peer_id);
+                        }
+                    });
+                });
+            ui.add_space(12.);
+        }
+    }
+
+    fn section(ui: &mut egui::Ui, name: &str, add: Option<&str>) -> bool {
+        let mut clicked = false;
+        ui.horizontal(|ui| {
+            ui.set_height(32.);
+            ui.add_space(12.);
+            ui.label(strong(name, 14.).color(style::MUTED));
+            if let Some(hint) = add {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.add_space(4.);
+                    clicked = icon_button(ui, Look::Ghost, Icon::Plus, hint, 32.).clicked();
+                });
+            }
+        });
+        clicked
+    }
+
+    fn rooms(&mut self, ui: &mut egui::Ui) {
+        let owner = self.ctrl.core.is_owner();
+        if Self::section(ui, "Salas", owner.then_some("Criar sala fixa")) {
+            self.new_room_name.clear();
+            self.new_room = Some(RoomKind::Fixed);
+        }
+        let fixed = self
+            .ctrl
+            .core
+            .manifest
+            .as_ref()
+            .map(|m| m.body.fixed_rooms.clone())
+            .unwrap_or_default();
+        for room in fixed {
+            let active = self.ctrl.core.active_room == Some(room.room_id);
+            let count = self.ctrl.room_participant_count(room.room_id);
+            let response = style::room(ui, &room.name, Icon::Hash, count, active, owner);
+            if response.clicked() && !active {
+                self.ctrl.join_room(room.room_id);
+            }
+            if owner {
+                let mut spot = response.rect;
+                spot.min.x = spot.right() - 38.;
+                let mut menu = ui.new_child(
+                    egui::UiBuilder::new()
+                        .id_salt(room.room_id)
+                        .max_rect(spot)
+                        .layout(Layout::centered_and_justified(egui::Direction::LeftToRight)),
+                );
+                let dots = strong("•••", 10.).color(if active { style::INK } else { style::MUTED });
+                let dots = egui::Button::new(dots).frame(false);
+                egui::menu::menu_custom_button(&mut menu, dots, |ui| {
+                    if menu_item(ui, Icon::Edit, "Renomear sala", style::TEXT) {
+                        self.rename_room_target = Some((room.room_id, room.name.clone()));
+                    }
+                    if menu_item(ui, Icon::Trash, "Excluir sala", style::DANGER) {
+                        self.ctrl.delete_fixed_room(room.room_id);
+                    }
+                })
+                .response
+                .on_hover_text(format!("Opções de {}", room.name));
+            }
+        }
+
+        ui.add_space(12.);
+        if Self::section(ui, "Temporárias", Some("Criar sala temporária")) {
+            self.new_room_name.clear();
+            self.new_room = Some(RoomKind::Temporary);
+        }
+        let temporary: Vec<_> = self
+            .ctrl
+            .core
+            .temp_rooms
+            .values()
+            .map(|t| t.definition.clone())
+            .collect();
+        if temporary.is_empty() {
+            ui.horizontal(|ui| {
+                ui.add_space(12.);
+                ui.label(muted("Nenhuma aberta agora.", 14.));
+            });
+        }
+        for room in temporary {
+            let active = self.ctrl.core.active_room == Some(room.room_id);
+            let count = self.ctrl.room_participant_count(room.room_id);
+            let response = style::room(ui, &room.name, Icon::Clock, count, active, false);
+            if response.clicked() && !active {
+                self.ctrl.join_room(room.room_id);
+            }
+        }
+    }
+
+    fn friends(&mut self, ui: &mut egui::Ui) {
+        Self::section(ui, "Amigos do grupo", None);
+        let me = self.ctrl.core.local_peer_id;
+        let room = self
+            .ctrl
+            .core
+            .active_room
+            .and_then(|id| self.ctrl.core.room(id))
+            .cloned();
+        let leader = room.as_ref().map(|r| r.leader);
+        let status = if leader == Some(me) {
+            "você · líder"
+        } else {
+            "você"
+        };
+        let live = self.ctrl.core.active_local_stream().is_some();
+        let nick = self.ctrl.core.local_nickname.clone();
+        style::person(ui, Face::Bear, &nick, status, style::MINT, live);
+
+        let peers: Vec<_> = self.ctrl.core.peers.values().cloned().collect();
+        for peer in &peers {
+            let here = room
+                .as_ref()
+                .is_some_and(|r| self.ctrl.core.present(peer.peer_id, r.room_id));
+            let can_manage = here && leader == Some(me);
+            let status = match peer.status {
+                PeerStatus::Online if here && leader == Some(peer.peer_id) => "líder da sala",
+                PeerStatus::Online if here => "nesta sala",
+                PeerStatus::Online => "online",
+                PeerStatus::Suspect => "reconectando",
+                _ => "offline",
+            };
+            let color = if here { style::MINT } else { style::MUTED };
+            let face = self.face_of(peer.peer_id);
+            let live = peer.publishing.is_some();
+            let response = style::person(ui, face, &peer.nickname, status, color, live)
+                .on_hover_text("Botão direito para ver opções");
+            response.context_menu(|ui| {
+                ui.set_width(style::MENU);
+                ui.horizontal(|ui| {
+                    ui.add_space(4.);
+                    style::face(ui, face, 38.);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 0.;
+                        ui.add(Label::new(strong(&peer.nickname, 15.5)).truncate());
+                        let detail = match peer.rtt_ms {
+                            Some(rtt) => format!("{status} · {rtt} ms"),
+                            None => status.into(),
+                        };
+                        ui.label(muted(detail, 13.5));
+                    });
+                });
+                ui.add_space(6.);
+                if here && let Some(stream) = &peer.publishing {
+                    if menu_item(ui, Icon::Eye, "Assistir à tela", style::TEXT) {
+                        self.ctrl.watch_stream(stream.stream_id);
+                    }
+                    if can_manage
+                        && menu_item(ui, Icon::Close, "Interromper transmissão", style::DANGER)
+                    {
+                        self.ctrl.cut_stream(peer.peer_id);
+                    }
+                }
+                if can_manage && menu_item(ui, Icon::Crown, "Passar liderança", style::TEXT) {
+                    self.ctrl.pass_leader(peer.peer_id);
+                }
+                if menu_item(ui, Icon::Copy, "Copiar apelido", style::TEXT) {
+                    ui.ctx().copy_text(peer.nickname.clone());
+                }
+            });
+        }
+        if !peers.is_empty() {
+            ui.horizontal(|ui| {
+                ui.add_space(12.);
+                let hint = "Clique com o botão direito em um amigo para ver opções.";
+                ui.add(Label::new(muted(hint, 13.)).wrap());
+            });
+        }
+    }
+
+    /// Faixa fixa enquanto a sua tela está sendo enviada.
+    fn live_banner(&mut self, ui: &mut egui::Ui) {
+        let Some(stream) = self.ctrl.core.active_local_stream().cloned() else {
+            return;
+        };
+        let viewers = match self.ctrl.core.local_subscribers.len() {
+            0 => "ninguém assistindo ainda".into(),
+            1 => "1 pessoa assistindo".into(),
+            n => format!("{n} pessoas assistindo"),
+        };
+        let metrics = self
+            .ctrl
+            .metrics
+            .lock()
+            .map(|m| m.clone())
+            .unwrap_or_default();
+        Frame::NONE
+            .fill(Color32::from_rgb(48, 29, 34))
+            .stroke(Stroke::new(1.5_f32, style::PEACH))
+            .corner_radius(20)
+            .inner_margin(Margin::symmetric(16, 11))
+            .show(ui, |ui| {
+                ui.allocate_ui_with_layout(
+                    vec2(ui.available_width(), 44.),
+                    Layout::right_to_left(Align::Center),
+                    |ui| {
+                        let wide = ui.available_width() > 520.;
+                        let label = if wide { "Parar transmissão" } else { "Parar" };
+                        let stop = button(ui, Look::Fill(style::PEACH), None, label, 44.);
+                        if stop.clicked() {
+                            self.ctrl.stop_local_share();
+                        }
+                        let mut preview = self.ctrl.local_preview_enabled;
+                        let label = if wide { "Ver minha prévia" } else { "Prévia" };
+                        if check(ui, &mut preview, label).changed() {
+                            self.ctrl.set_local_preview(preview);
+                        }
+                        ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                            ui.spacing_mut().item_spacing.y = 0.;
+                            ui.add_space(1.);
+                            let title = heading("Você está ao vivo", 18.).color(style::PEACH);
+                            ui.add(Label::new(title).truncate());
+                            let detail = format!(
+                                "{} · {viewers} · {:.0}/{} fps",
+                                stream.source_label, metrics.tx_fps, stream.fps
+                            );
+                            let hardware = if metrics.encoder_hardware { "HW" } else { "SW" };
+                            ui.add(Label::new(muted(detail, 14.)).truncate())
+                                .on_hover_text(format!("{} kbps ({hardware})", metrics.tx_kbps));
+                        });
+                    },
+                );
+                if self.ctrl.sending_audio() {
+                    ui.horizontal(|ui| {
+                        let sound = match &self.audio_app {
+                            Some(app) if self.sound_mode == SoundMode::Only => {
+                                format!("Enviando só o som de {}", app.name)
+                            }
+                            Some(app) => format!("Enviando o som do PC, menos {}", app.name),
+                            None => "Enviando o som do PC inteiro".into(),
+                        };
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let off = button(ui, Look::Soft, Some(Icon::Mute), "Desligar som", 38.);
+                            if off.clicked() {
+                                self.ctrl.stop_audio();
+                            }
+                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                let text = muted(sound, 14.).color(style::WARN);
+                                ui.add(Label::new(text).truncate());
+                            });
+                        });
+                    });
+                }
+            });
+        ui.add_space(12.);
     }
 
     fn render_main_stage(&mut self, ctx: &egui::Context) {
+        let compact = ctx.screen_rect().width() < 900.;
+        let margin = match (self.fullscreen, compact) {
+            (true, _) => Margin::same(14),
+            (_, true) => Margin::symmetric(12, 14),
+            _ => Margin {
+                left: 16,
+                right: 28,
+                top: 18,
+                bottom: 20,
+            },
+        };
         egui::CentralPanel::default()
-            .frame(Frame::NONE.fill(BG_CANVAS).inner_margin(Margin::same(
-                if ctx.screen_rect().width() < 900. {
-                    14
-                } else {
-                    26
-                },
-            )))
+            .frame(Frame::NONE.fill(style::BG).inner_margin(margin))
             .show(ctx, |ui| {
-                // Config recovery warning banner if any.
-                if let Some(warn) = self.ctrl.config_warning.clone() {
-                    Frame::NONE
-                        .fill(Color32::from_rgb(70, 32, 38))
-                        .corner_radius(CornerRadius::same(6))
-                        .inner_margin(Margin::same(10))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new(warn).color(TEXT_PRIMARY));
-                                if ui.small_button("Fechar aviso").clicked() {
-                                    self.ctrl.config_warning = None;
-                                }
-                            });
-                        });
-                    ui.add_space(8.0);
-                }
-
-                // Persistent active-sharing banner with prominent Stop button.
-                if let Some(local_stream) = self.ctrl.core.active_local_stream().cloned() {
-                    let viewer_count = self.ctrl.core.local_subscribers.len();
-                    let metrics = self
-                        .ctrl
-                        .metrics
-                        .lock()
-                        .map(|m| m.clone())
-                        .unwrap_or_default();
-                    Frame::NONE
-                        .fill(Color32::from_rgb(56, 18, 34))
-                        .stroke(Stroke::new(1.0_f32, ACCENT_WINE))
-                        .corner_radius(CornerRadius::same(6))
-                        .inner_margin(Margin::symmetric(12, 8))
-                        .show(ui, |ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(
-                                    RichText::new("• TRANSMITINDO")
-                                        .strong()
-                                        .color(Color32::from_rgb(255, 110, 140)),
-                                );
-                                ui.label(format!(
-                                    "{} · {} espectadores · {:.0}/{} FPS · {} kbps ({})",
-                                    local_stream.source_label,
-                                    viewer_count,
-                                    metrics.tx_fps,
-                                    local_stream.fps,
-                                    metrics.tx_kbps,
-                                    if metrics.encoder_hardware { "HW" } else { "SW" }
-                                ));
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if danger_button(ui, "Parar transmissão").clicked() {
-                                            self.ctrl.stop_local_share();
-                                        }
-                                        let mut prev = self.ctrl.local_preview_enabled;
-                                        if ui.checkbox(&mut prev, "Prévia local").changed() {
-                                            self.ctrl.set_local_preview(prev);
-                                        }
-                                    },
-                                );
-                            });
-                        });
-                    if self.ctrl.sending_audio() {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.colored_label(
-                                STATUS_WARN,
-                                self.audio_app
-                                    .as_ref()
-                                    .map(|a| {
-                                        if self.sound_mode == SoundMode::Only {
-                                            format!("Som apenas de {}", a.name)
-                                        } else {
-                                            format!("Som do PC • exceto {}", a.name)
-                                        }
-                                    })
-                                    .unwrap_or_else(|| "Som do PC ativo".into()),
-                            );
-                            if ui.button("Desligar som enviado").clicked() {
-                                self.ctrl.stop_audio();
-                            }
-                        });
+                self.config_warning(ui);
+                self.live_banner(ui);
+                match self.ctrl.core.active_room {
+                    Some(room_id) => self.active_room(ui, room_id),
+                    None => {
+                        self.stage_header(ui, "Salas", "");
+                        let size = ui.available_size() - vec2(0., 74.);
+                        self.cinema(ui, size, None);
+                        ui.add_space(14.);
+                        let title = "Escolha uma sala para começar";
+                        Self::footer_text(ui, title, "Entrar na sala não mostra a sua tela.");
                     }
-                    ui.add_space(8.0);
-                }
-
-                let Some(room_id) = self.ctrl.core.active_room else {
-                    let size = Vec2::new(
-                        ui.available_width(),
-                        ui.available_height().min(ui.available_width() * 0.63),
-                    );
-                    self.cinema(ui, size, "Escolha uma sala para começar", false);
-                    ui.add_space(12.);
-                    ui.colored_label(
-                        TEXT_MUTED,
-                        "Entrar na sala não inicia a captura da sua tela.",
-                    );
-                    return;
-                };
-
-                let room_name = self
-                    .ctrl
-                    .core
-                    .manifest
-                    .as_ref()
-                    .and_then(|m| {
-                        m.body
-                            .fixed_rooms
-                            .iter()
-                            .find(|r| r.room_id == room_id)
-                            .map(|r| r.name.clone())
-                    })
-                    .or_else(|| {
-                        self.ctrl
-                            .core
-                            .temp_rooms
-                            .get(&room_id)
-                            .map(|t| format!("{} (temporária)", t.definition.name))
-                    })
-                    .unwrap_or_else(|| "Sala".into());
-
-                let participants = self.ctrl.core.participants_in_room(room_id);
-
-                if !self.fullscreen {
-                    ui.horizontal(|ui| {
-                        ui.heading(
-                            RichText::new(&room_name)
-                                .family(egui::FontFamily::Name("heading".into()))
-                                .color(TEXT_PRIMARY)
-                                .size(27.0),
-                        );
-                        ui.label(
-                            RichText::new(format!("{} na sala", participants.len()))
-                                .color(TEXT_MUTED),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.button("Sair da sala").clicked() {
-                                self.ctrl.leave_room();
-                            }
-                        });
-                    });
-                    ui.add_space(8.0);
-                }
-
-                let viewing = self.ctrl.core.currently_viewing_stream();
-                let show_video = self.video_active();
-                let streams = self.ctrl.available_streams_in_active_room();
-                let remote = streams.iter().find(|(_, _, local)| !local);
-                let footer_reserve = if self.fullscreen {
-                    50.
-                } else if remote.is_some() {
-                    142.
-                } else {
-                    90.
-                };
-                let player_height = (ui.available_height() - footer_reserve).max(80.);
-                ui.allocate_ui_with_layout(
-                    Vec2::new(ui.available_width(), player_height),
-                    egui::Layout::top_down(egui::Align::Min),
-                    |ui| {
-                        if show_video {
-                            let m = self
-                                .ctrl
-                                .metrics
-                                .lock()
-                                .map(|g| g.clone())
-                                .unwrap_or_default();
-                            let rtt_txt = self
-                                .ctrl
-                                .viewer_publisher
-                                .and_then(|pid| self.ctrl.core.peers.get(&pid))
-                                .and_then(|p| p.rtt_ms)
-                                .map(|r| format!(" · RTT {r} ms"))
-                                .unwrap_or_default();
-                            let overlay = if self.ctrl.local_preview_enabled && viewing.is_none() {
-                                format!(
-                                    "Prévia local · {:.0} FPS · {} kbps ({})",
-                                    m.tx_fps,
-                                    m.tx_kbps,
-                                    if m.encoder_hardware { "HW" } else { "SW" }
-                                )
-                            } else {
-                                format!(
-                                    "{}×{} · {:.0} FPS{rtt_txt}",
-                                    m.rx_width, m.rx_height, m.rx_fps
-                                )
-                            };
-                            let resp = self.video_view.ui(ui, &self.ctrl.video_slot, &overlay);
-                            if resp.double_clicked() {
-                                self.toggle_fullscreen(ctx);
-                            }
-                        } else {
-                            let label = if let Some((name, _, _)) = remote {
-                                format!("Assistir à tela de {name}")
-                            } else if self.ctrl.core.active_local_stream().is_some() {
-                                "Sua tela está ao vivo".into()
-                            } else {
-                                "A sala está aberta".into()
-                            };
-                            if self.cinema(ui, ui.available_size(), &label, remote.is_some())
-                                && let Some((_, info, _)) = remote
-                            {
-                                self.ctrl.watch_stream(info.stream_id);
-                            }
-                        }
-                    },
-                );
-
-                ui.add_space(12.);
-                ui.horizontal_wrapped(|ui| {
-                    if !self.fullscreen
-                        && self.ctrl.core.active_local_stream().is_none()
-                        && primary_button(ui, "Compartilhar tela").clicked()
-                    {
-                        self.ctrl.refresh_capture_sources();
-                        self.selected_source_idx = 0;
-                        self.share_preset = self.ctrl.settings.default_preset;
-                        self.sound_mode = SoundMode::Off;
-                        self.source_kind = SourceKind::Monitor;
-                        self.audio_app = None;
-                        self.search_app.clear();
-                        self.show_share_modal = true;
-                    }
-                    if viewing.is_some() && !self.ctrl.sending_audio() {
-                        ui.label("Volume");
-                        if ui
-                            .add(
-                                egui::Slider::new(&mut self.ctrl.volume, 0..=100)
-                                    .suffix("%")
-                                    .text(""),
-                            )
-                            .changed()
-                        {
-                            self.ctrl.muted = false;
-                        }
-                        ui.checkbox(&mut self.ctrl.muted, "Silenciar");
-                    }
-                    if viewing.is_some() && ui.button("Parar de assistir").clicked() {
-                        self.ctrl.stop_viewing();
-                        self.video_view.clear();
-                    }
-                    if (show_video || self.fullscreen)
-                        && ui
-                            .button(if self.fullscreen {
-                                "Sair da tela cheia (Esc)"
-                            } else {
-                                "Tela cheia"
-                            })
-                            .clicked()
-                    {
-                        self.toggle_fullscreen(ctx);
-                    }
-                    if !show_video && !self.fullscreen && remote.is_none() {
-                        let text = match &self.ctrl.core.view_phase {
-                            ViewPhase::Ended(msg) | ViewPhase::Failed(msg) => msg.as_str(),
-                            _ if self.ctrl.core.active_local_stream().is_some() => {
-                                "Prévia desativada"
-                            }
-                            _ => "Ninguém está transmitindo agora.",
-                        };
-                        ui.colored_label(TEXT_MUTED, text);
-                    }
-                });
-                if !self.fullscreen && remote.is_some() {
-                    ScrollArea::horizontal().show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            for (name, info, local) in streams {
-                                if local {
-                                    continue;
-                                }
-                                let selected = viewing == Some(info.stream_id);
-                                let status = if selected { "Assistindo" } else { "Assistir" };
-                                if ui
-                                    .selectable_label(selected, format!("{status} · {name}"))
-                                    .on_hover_text(format!(
-                                        "{}×{} · {} fps",
-                                        info.width, info.height, info.fps
-                                    ))
-                                    .clicked()
-                                    && !selected
-                                {
-                                    self.ctrl.watch_stream(info.stream_id);
-                                }
-                            }
-                        })
-                    });
                 }
             });
     }
 
-    fn cinema(&mut self, ui: &mut egui::Ui, size: Vec2, label: &str, live: bool) -> bool {
-        let texture = self.landscape.get_or_insert_with(|| {
-            artwork(ui.ctx(), "cinema", include_bytes!("../assets/cinema.png"))
+    fn stage_header(&mut self, ui: &mut egui::Ui, title: &str, detail: &str) {
+        ui.horizontal(|ui| {
+            ui.set_height(44.);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                self.vpn_status(ui);
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 14.;
+                    ui.label(heading(title, 30.));
+                    ui.add(Label::new(muted(detail, 15.5)).truncate());
+                });
+            });
         });
+        ui.add_space(8.);
+    }
+
+    fn footer_text(ui: &mut egui::Ui, title: &str, detail: &str) {
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 0.;
+            ui.add(Label::new(heading(title, 20.)).truncate());
+            ui.add(Label::new(muted(detail, 15.)).truncate());
+        });
+    }
+
+    fn active_room(&mut self, ui: &mut egui::Ui, room_id: RoomId) {
+        if !self.fullscreen {
+            let name = match self.ctrl.core.room(room_id) {
+                Some(room) if room.name.chars().count() > 24 => {
+                    room.name.chars().take(23).chain(['…']).collect()
+                }
+                Some(room) => room.name.clone(),
+                None => "Sala".into(),
+            };
+            let people = self.ctrl.core.participants_in_room(room_id).len();
+            let temporary = if self.ctrl.core.temp_rooms.contains_key(&room_id) {
+                " · temporária"
+            } else {
+                ""
+            };
+            self.stage_header(ui, &name, &format!("{people} na sala{temporary}"));
+        }
+
+        let viewing = self.ctrl.core.currently_viewing_stream();
+        let show_video = self.video_active();
+        let streams: Vec<_> = self
+            .ctrl
+            .available_streams_in_active_room()
+            .into_iter()
+            .filter(|(_, _, local)| !local)
+            .collect();
+        // O palco já oferece a primeira transmissão. A lista aparece quando há o que escolher.
+        let choose = !self.fullscreen
+            && (streams.len() > 1 || (show_video && viewing.is_none() && !streams.is_empty()));
+        let reserve = 66. + if choose { 50. } else { 0. };
+        let size = vec2(
+            ui.available_width(),
+            (ui.available_height() - reserve).max(80.),
+        );
+        if show_video {
+            let overlay = self.video_overlay(viewing.is_some());
+            let response = ui
+                .allocate_ui(size, |ui| {
+                    self.video_view.ui(ui, &self.ctrl.video_slot, &overlay)
+                })
+                .inner;
+            if response.double_clicked() {
+                self.toggle_fullscreen(ui.ctx());
+            }
+        } else {
+            let first = streams.first();
+            let label = first.map(|(name, _, _)| format!("Assistir à tela de {name}"));
+            if self.cinema(ui, size, label.as_deref())
+                && let Some((_, stream, _)) = first
+            {
+                self.ctrl.watch_stream(stream.stream_id);
+            }
+        }
+        ui.add_space(14.);
+        if choose {
+            ScrollArea::horizontal().show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    for (name, stream, _) in &streams {
+                        let selected = viewing == Some(stream.stream_id);
+                        let (look, text) = if selected {
+                            (Look::Fill(style::MINT), format!("Assistindo {name}"))
+                        } else {
+                            (Look::Soft, format!("Assistir {name}"))
+                        };
+                        let details =
+                            format!("{}×{} · {} fps", stream.width, stream.height, stream.fps);
+                        if button(ui, look, Some(Icon::Eye), &text, 38.)
+                            .on_hover_text(details)
+                            .clicked()
+                            && !selected
+                        {
+                            self.ctrl.watch_stream(stream.stream_id);
+                        }
+                    }
+                });
+            });
+        }
+        let watching = streams
+            .iter()
+            .find(|(_, stream, _)| viewing == Some(stream.stream_id))
+            .map(|(name, _, _)| name.clone());
+        let live = streams.first().map(|(name, _, _)| name.clone());
+        self.stage_footer(ui, watching, live, viewing.is_some(), show_video);
+    }
+
+    fn video_overlay(&self, viewing: bool) -> String {
+        let m = self
+            .ctrl
+            .metrics
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        if !viewing {
+            let hardware = if m.encoder_hardware { "HW" } else { "SW" };
+            return format!(
+                "Sua prévia · {:.0} fps · {} kbps ({hardware})",
+                m.tx_fps, m.tx_kbps
+            );
+        }
+        let rtt = self
+            .ctrl
+            .viewer_publisher
+            .and_then(|pid| self.ctrl.core.peers.get(&pid))
+            .and_then(|p| p.rtt_ms)
+            .map(|r| format!(" · {r} ms"))
+            .unwrap_or_default();
+        format!("{}×{} · {:.0} fps{rtt}", m.rx_width, m.rx_height, m.rx_fps)
+    }
+
+    fn stage_footer(
+        &mut self,
+        ui: &mut egui::Ui,
+        watching: Option<String>,
+        live: Option<String>,
+        viewing: bool,
+        show_video: bool,
+    ) {
+        let sharing = self.ctrl.core.active_local_stream().is_some();
+        let (title, detail) = if let Some(name) = &watching {
+            (format!("Tela de {name}"), "Você está assistindo.".into())
+        } else if let ViewPhase::Ended(msg) | ViewPhase::Failed(msg) = &self.ctrl.core.view_phase {
+            ("A sala está aberta".into(), msg.clone())
+        } else if sharing {
+            let text = if show_video {
+                "Esta é a sua prévia."
+            } else {
+                "Sua prévia está desligada."
+            };
+            ("Sua tela está ao vivo".into(), text.into())
+        } else if let Some(name) = &live {
+            (
+                format!("{name} está ao vivo"),
+                "Assista quando quiser.".into(),
+            )
+        } else {
+            let text = "Ninguém está transmitindo agora.";
+            ("A sala está aberta".into(), text.into())
+        };
+        let size = vec2(ui.available_width(), 50.);
+        ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 10.;
+            let wide = ui.available_width() > 560.;
+            if self.fullscreen {
+                let exit = button(ui, Look::Soft, Some(Icon::Full), "Sair da tela cheia", 48.);
+                if exit.on_hover_text("Esc").clicked() {
+                    self.toggle_fullscreen(ui.ctx());
+                }
+            } else {
+                if !sharing
+                    && style::action(
+                        ui,
+                        Look::Fill(style::PEACH),
+                        Icon::Screen,
+                        "Compartilhar tela",
+                        !viewing,
+                    )
+                    .clicked()
+                {
+                    self.open_share();
+                }
+                let room = wide && !viewing;
+                if style::action(ui, Look::Soft, Icon::Exit, "Sair da sala", room).clicked() {
+                    self.ctrl.leave_room();
+                }
+                if show_video
+                    && icon_button(ui, Look::Soft, Icon::Full, "Tela cheia", 48.).clicked()
+                {
+                    self.toggle_fullscreen(ui.ctx());
+                }
+            }
+            if viewing {
+                if style::action(ui, Look::Soft, Icon::Close, "Parar de assistir", wide).clicked() {
+                    self.ctrl.stop_viewing();
+                    self.video_view.clear();
+                }
+                // Enquanto você envia som, o das outras telas fica mudo para não dar eco.
+                if !self.ctrl.sending_audio() {
+                    ui.add_space(6.);
+                    ui.spacing_mut().slider_width = if wide { 90. } else { 56. };
+                    let slider =
+                        egui::Slider::new(&mut self.ctrl.volume, 0..=100).show_value(false);
+                    if ui.add(slider).on_hover_text("Volume").changed() {
+                        self.ctrl.muted = false;
+                    }
+                    let (icon, name) = if self.ctrl.muted {
+                        (Icon::Mute, "Ligar o som")
+                    } else {
+                        (Icon::Sound, "Silenciar")
+                    };
+                    if icon_button(ui, Look::Ghost, icon, name, 40.).clicked() {
+                        self.ctrl.muted = !self.ctrl.muted;
+                    }
+                }
+            }
+            if ui.available_width() > 90. {
+                ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                    Self::footer_text(ui, &title, &detail);
+                });
+            }
+        });
+    }
+
+    /// Paisagem do palco vazio. Com `watch`, mostra o botão para assistir e diz se foi clicado.
+    fn cinema(&mut self, ui: &mut egui::Ui, size: Vec2, watch: Option<&str>) -> bool {
+        let texture = self.landscape.get_or_insert_with(|| {
+            let bytes = include_bytes!("../assets/cinema.png");
+            style::load_png(ui.ctx(), "cinema", bytes)
+        });
+        let size = size.max(Vec2::splat(1.));
         let (area, _) = ui.allocate_exact_size(size, egui::Sense::hover());
-        let uv = Vec2::splat(0.5);
         let scale = (size.x / texture.size_vec2().x).max(size.y / texture.size_vec2().y);
-        let crop = egui::Rect::from_center_size(uv.to_pos2(), size / (texture.size_vec2() * scale));
+        let crop = egui::Rect::from_center_size(
+            Vec2::splat(0.5).to_pos2(),
+            size / (texture.size_vec2() * scale),
+        );
         egui::Image::new((texture.id(), size))
             .uv(crop)
-            .corner_radius(18)
+            .corner_radius(26)
             .paint_at(ui, area);
-        let mut clicked = false;
-        ui.scope_builder(
-            egui::UiBuilder::new()
-                .max_rect(area)
-                .layout(egui::Layout::centered_and_justified(
-                    egui::Direction::LeftToRight,
-                )),
-            |ui| {
-                let width = (ui
-                    .painter()
-                    .layout_no_wrap(label.into(), FontId::proportional(19.), TEXT_PRIMARY)
-                    .size()
-                    .x
-                    + if live { 76. } else { 42. })
-                .min(size.x - 16.);
-                let rect = egui::Rect::from_center_size(area.center(), Vec2::new(width, 54.));
-                if live {
-                    clicked = ui
-                        .put(
-                            rect,
-                            egui::Button::new(RichText::new(label).size(19.).color(BG_CANVAS))
-                                .fill(PEACH)
-                                .corner_radius(27)
-                                .truncate(),
-                        )
-                        .clicked();
-                } else {
-                    ui.painter().rect_filled(
-                        rect,
-                        27,
-                        Color32::from_rgba_unmultiplied(20, 14, 32, 212),
-                    );
-                    ui.painter().text(
-                        rect.center(),
-                        egui::Align2::CENTER_CENTER,
-                        label,
-                        FontId::proportional(19.),
-                        TEXT_PRIMARY,
-                    );
-                }
-            },
-        );
-        clicked
+        let Some(label) = watch else {
+            return false;
+        };
+        let spot = egui::Rect::from_center_size(area.center(), vec2(area.width() - 24., 56.));
+        let place = egui::UiBuilder::new()
+            .max_rect(spot)
+            .layout(Layout::top_down(Align::Center));
+        // Filho solto: o botão fica por cima sem mexer no que vem depois do palco.
+        let mut over = ui.new_child(place);
+        button(
+            &mut over,
+            Look::Fill(style::PEACH),
+            Some(Icon::Eye),
+            label,
+            54.,
+        )
+        .clicked()
+    }
+
+    fn open_share(&mut self) {
+        self.ctrl.refresh_capture_sources();
+        self.selected_source_idx = 0;
+        self.share_preset = self.ctrl.settings.default_preset;
+        self.sound_mode = SoundMode::Off;
+        self.source_kind = SourceKind::Monitor;
+        self.audio_app = None;
+        self.search_app.clear();
+        self.show_share_modal = true;
     }
 
     fn share_dialog(&mut self, ctx: &egui::Context) {
@@ -1051,101 +1082,61 @@ impl SincroApp {
             self.show_share_modal = false;
             return;
         }
-        let modal = egui::Modal::new(egui::Id::new("share"))
-            .backdrop_color(Color32::from_black_alpha(184))
-            .frame(
-                Frame::window(&ctx.style())
-                    .inner_margin(24)
-                    .corner_radius(22),
-            )
-            .show(ctx, |ui| {
-                ui.set_width(600.);
-                ui.horizontal(|ui| {
-                    ui.image((self.logo.id(), Vec2::splat(36.)));
-                    ui.label(heading("Compartilhar tela", 25.));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .add(egui::Button::new(RichText::new("×").size(22.)).frame(false))
-                            .on_hover_text("Fechar")
-                            .clicked()
-                        {
-                            self.show_share_modal = false;
-                        }
-                    });
-                });
-                ui.add_space(12.);
-                ScrollArea::vertical()
-                    .id_salt("share_options")
-                    .max_height((ctx.screen_rect().height() - 207.).max(150.))
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        self.share_source(ui);
-                        ui.add_space(14.);
-                        self.quality(ui);
-                        ui.add_space(16.);
-                        self.sound_options(ui);
-                        ui.add_space(6.);
-                    });
-                ui.add_space(12.);
-                ui.horizontal(|ui| {
-                    ui.add(egui::Label::new(
-                        RichText::new("Somente pessoas autorizadas")
-                            .color(TEXT_MUTED)
-                            .size(13.),
-                    ))
-                    .on_hover_text("Espectadores podem gravar a tela com outros programas.");
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let start =
-                            egui::Button::new(heading("Iniciar transmissão", 16.).color(BG_CANVAS))
-                                .min_size(Vec2::new(184., 44.))
-                                .fill(PEACH)
-                                .corner_radius(14);
-                        let source = self
-                            .ctrl
-                            .share_sources
-                            .get(self.selected_source_idx)
-                            .filter(|s| s.kind == self.source_kind);
-                        use sincro_win::audio::Source;
-                        let sound = match self.sound_mode {
-                            SoundMode::Off => None,
-                            SoundMode::Computer => Some(Source::Computer),
-                            SoundMode::Except => self.audio_app.clone().map(Source::Except),
-                            SoundMode::Only => self.audio_app.clone().map(Source::Only),
-                        };
-                        let ready = source.is_some()
-                            && (self.sound_mode == SoundMode::Off || sound.is_some());
-                        if ui.add_enabled(ready, start).clicked()
-                            && let Some(src) = source.cloned()
-                        {
-                            self.ctrl.start_local_share(src, self.share_preset, sound);
-                            self.show_share_modal = false;
-                        }
-                        if ui.add(egui::Button::new("Cancelar").frame(false)).clicked() {
-                            self.show_share_modal = false;
-                        }
-                    });
-                });
-            });
-        if modal.should_close() {
-            self.show_share_modal = false;
+        use sincro_win::audio::Source;
+        let source = self
+            .ctrl
+            .share_sources
+            .get(self.selected_source_idx)
+            .filter(|s| s.kind == self.source_kind)
+            .cloned();
+        let sound = match self.sound_mode {
+            SoundMode::Off => None,
+            SoundMode::Computer => Some(Source::Computer),
+            SoundMode::Except => self.audio_app.clone().map(Source::Except),
+            SoundMode::Only => self.audio_app.clone().map(Source::Only),
+        };
+        let ready = source.is_some() && (self.sound_mode == SoundMode::Off || sound.is_some());
+        let reply = Dialog {
+            id: "compartilhar",
+            title: "Compartilhar tela",
+            detail: "Só quem está na sala consegue assistir.",
+            color: style::PEACH,
+            faces: &[Face::Cat],
+            cancel: "Cancelar",
+            action: Some(("Iniciar transmissão", ready)),
         }
+        .show(ctx, |ui| {
+            row(ui, "O que mostrar", "", |ui| self.share_source(ui));
+            row(ui, "Qualidade", "", |ui| {
+                quality(ui, &mut self.share_preset);
+            });
+            row(ui, "Som", "Sem microfone", |ui| self.sound_options(ui));
+        });
+        match reply {
+            Reply::Stay => return,
+            Reply::Close => {}
+            Reply::Confirm => {
+                if let Some(source) = source {
+                    self.ctrl
+                        .start_local_share(source, self.share_preset, sound);
+                }
+            }
+        }
+        self.show_share_modal = false;
     }
 
     fn share_source(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            for (kind, label) in [
-                (SourceKind::Monitor, "Telas"),
-                (SourceKind::Window, "Janelas"),
-            ] {
-                if ui
-                    .selectable_value(&mut self.source_kind, kind, heading(label, 16.))
-                    .changed()
-                {
-                    self.selected_source_idx = usize::MAX;
-                }
+            let kinds = [SourceKind::Monitor, SourceKind::Window];
+            let active = usize::from(self.source_kind == SourceKind::Window);
+            if let Some(i) = tabs(ui, 190., &[(None, "Telas"), (None, "Janelas")], active)
+                && i != active
+            {
+                self.source_kind = kinds[i];
+                self.selected_source_idx = usize::MAX;
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Atualizar").clicked() {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if button(ui, Look::Ghost, Some(Icon::Refresh), "Atualizar", 38.).clicked() {
                     let previous = self
                         .ctrl
                         .share_sources
@@ -1166,49 +1157,37 @@ impl SincroApp {
             });
         });
         let screens = self.source_kind == SourceKind::Monitor;
-        let count = self
+        let sources: Vec<_> = self
             .ctrl
             .share_sources
             .iter()
-            .filter(|s| s.kind == self.source_kind)
-            .count();
-        if count == 0 {
-            ui.colored_label(TEXT_MUTED, "Nenhuma fonte disponível. Tente atualizar.");
+            .enumerate()
+            .filter(|(_, s)| s.kind == self.source_kind)
+            .collect();
+        if sources.is_empty() {
+            ui.label(muted("Nada para mostrar aqui. Tente atualizar.", 14.5));
         } else {
-            let cols = count.min(3) as f32;
+            let cols = sources.len().min(if screens { 3 } else { 2 }) as f32;
             let width = (ui.available_width() - (cols - 1.) * ui.spacing().item_spacing.x) / cols;
             ScrollArea::horizontal()
                 .id_salt(("sources", screens))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        for (n, (idx, src)) in self
-                            .ctrl
-                            .share_sources
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, s)| s.kind == self.source_kind)
-                            .enumerate()
-                        {
+                        for (n, (idx, src)) in sources.into_iter().enumerate() {
+                            let (icon, title) = if screens {
+                                let main = if src.is_primary { " · Principal" } else { "" };
+                                (Icon::Screen, format!("Tela {}{main}", n + 1))
+                            } else {
+                                (Icon::Window, src.name.clone())
+                            };
+                            let detail = if screens {
+                                format!("{} × {}", src.width, src.height)
+                            } else {
+                                String::new()
+                            };
                             let selected = self.selected_source_idx == idx;
-                            let title = if screens {
-                                format!(
-                                    "Tela {}{}",
-                                    n + 1,
-                                    if src.is_primary { " · Principal" } else { "" }
-                                )
-                            } else {
-                                src.name.clone()
-                            };
-                            let button = if screens {
-                                option_button(
-                                    &format!("{title}\n{} × {}", src.width, src.height),
-                                    selected,
-                                )
-                            } else {
-                                option_button(&title, selected).truncate()
-                            };
-                            if ui
-                                .add_sized([width, 64.], button)
+                            let size = vec2(width, if screens { 78. } else { 62. });
+                            if option(ui, size, Some(icon), &title, &detail, selected)
                                 .on_hover_text(&src.name)
                                 .clicked()
                             {
@@ -1216,15 +1195,15 @@ impl SincroApp {
                             }
                         }
                     });
+                    ui.add_space(4.);
                 });
         }
         ui.horizontal(|ui| {
-            ui.checkbox(&mut self.ctrl.settings.capture_cursor, "Mostrar cursor");
+            check(ui, &mut self.ctrl.settings.capture_cursor, "Mostrar cursor");
             ui.add_space(14.);
             let mut preview = self.ctrl.local_preview_enabled;
-            if ui
-                .checkbox(&mut preview, "Ver minha prévia")
-                .on_hover_text("Usa mais GPU")
+            if check(ui, &mut preview, "Ver minha prévia")
+                .on_hover_text("Usa mais placa de vídeo")
                 .changed()
             {
                 self.ctrl.set_local_preview(preview);
@@ -1232,55 +1211,17 @@ impl SincroApp {
         });
     }
 
-    fn quality(&mut self, ui: &mut egui::Ui) {
-        ui.label(heading("Qualidade", 16.));
-        let options = [
-            VideoPreset::Economico,
-            VideoPreset::Leve,
-            VideoPreset::Padrao,
-            VideoPreset::Fluido,
-        ];
-        ui.columns(options.len(), |cols| {
-            for (col, preset) in cols.iter_mut().zip(options) {
-                let selected = self.share_preset == preset;
-                let text = format!(
-                    "{}p\n{} fps",
-                    preset.max_dimensions().1,
-                    preset.target_fps()
-                );
-                let button = option_button(&text, selected);
-                if col
-                    .add_sized([col.available_width(), 65.], button)
-                    .on_hover_text(preset.label())
-                    .clicked()
-                {
-                    self.share_preset = preset;
-                }
-            }
-        });
-    }
-
     fn sound_options(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.label(heading("Som da transmissão", 16.));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.colored_label(TEXT_MUTED, "Sem microfone");
-            });
-        });
         let options = [
-            (SoundMode::Off, "Sem som"),
-            (SoundMode::Computer, "PC inteiro"),
-            (SoundMode::Except, "Tudo menos…"),
-            (SoundMode::Only, "Só um app"),
+            (SoundMode::Off, Icon::Mute, "Sem som"),
+            (SoundMode::Computer, Icon::Sound, "PC inteiro"),
+            (SoundMode::Except, Icon::Minus, "Tudo menos"),
+            (SoundMode::Only, Icon::App, "Só um app"),
         ];
         ui.columns(4, |cols| {
-            for (col, (mode, label)) in cols.iter_mut().zip(options) {
-                if col
-                    .add_sized(
-                        [col.available_width(), 46.],
-                        option_button(label, self.sound_mode == mode),
-                    )
-                    .clicked()
+            for (col, (mode, icon, label)) in cols.iter_mut().zip(options) {
+                let size = vec2(col.available_width(), 62.);
+                if option(col, size, Some(icon), label, "", self.sound_mode == mode).clicked()
                     && self.sound_mode != mode
                 {
                     self.sound_mode = mode;
@@ -1300,24 +1241,21 @@ impl SincroApp {
             }
         });
         if matches!(self.sound_mode, SoundMode::Only | SoundMode::Except) {
-            ui.add_space(4.);
             ui.horizontal(|ui| {
-                ui.spacing_mut().interact_size.y = 38.;
+                ui.spacing_mut().interact_size.y = 44.;
+                ui.visuals_mut().widgets.inactive.weak_bg_fill = style::BG;
                 let label = self
                     .audio_app
                     .as_ref()
                     .map(|a| a.name.trim_end_matches(".exe"))
                     .unwrap_or("Escolha um aplicativo");
                 egui::ComboBox::from_id_salt("audio_app")
-                    .width(ui.available_width() - 90.)
+                    .width(ui.available_width() - 52.)
                     .height(180.)
                     .truncate()
-                    .selected_text(heading(label, 16.))
+                    .selected_text(strong(label, 15.5))
                     .show_ui(ui, |ui| {
-                        ui.add(
-                            TextEdit::singleline(&mut self.search_app)
-                                .hint_text("Buscar aplicativo"),
-                        );
+                        ui.add(field(&mut self.search_app, "Buscar aplicativo"));
                         let search = self.search_app.trim().to_lowercase();
                         for app in self
                             .applications
@@ -1335,13 +1273,417 @@ impl SincroApp {
                     .on_hover_text(
                         "O filtro vale para o aplicativo inteiro, incluindo todas as abas.",
                     );
-                if ui.button("Atualizar").clicked() {
+                let refresh = "Atualizar aplicativos";
+                if icon_button(ui, Look::Ghost, Icon::Refresh, refresh, 42.).clicked() {
                     self.applications = sincro_win::audio::applications();
                     self.audio_app.take_if(|a| !self.applications.contains(a));
                 }
             });
         } else if self.sound_mode == SoundMode::Computer {
-            ui.colored_label(STATUS_WARN, "Inclui chamadas e notificações.");
+            let text = "Inclui chamadas e notificações.";
+            ui.label(muted(text, 14.).color(style::WARN));
+        }
+    }
+
+    fn invite_dialog(&mut self, ctx: &egui::Context) {
+        let invite = self.ctrl.generate_invite_string();
+        let reply = Dialog {
+            id: "membros",
+            title: "Convite e membros",
+            detail: "Mande o código para quem você quer no grupo.",
+            color: style::LILAC,
+            faces: &[Face::Ghost],
+            cancel: "Fechar",
+            action: Some(("Copiar convite", invite.is_ok())),
+        }
+        .show(ctx, |ui| {
+            row(ui, "Código do convite", "", |ui| match &invite {
+                Ok(code) => {
+                    info(ui, style::SURFACE, |ui| {
+                        ui.label(RichText::new(code).monospace().size(12.5));
+                    });
+                    let text = "Não leva a senha do Radmin nem sua chave privada.";
+                    ui.label(muted(text, 14.));
+                }
+                Err(e) => {
+                    ui.add_space(8.);
+                    ui.label(muted(e, 14.5).color(style::WARN));
+                }
+            });
+            let (owner, members) = self
+                .ctrl
+                .core
+                .manifest
+                .as_ref()
+                .map(|m| (m.body.owner_id, m.body.members.clone()))
+                .unwrap_or((self.ctrl.core.local_peer_id, Vec::new()));
+            row(ui, "Membros", "", |ui| {
+                for member in members {
+                    self.member(ui, &member, owner);
+                }
+            });
+        });
+        match reply {
+            Reply::Stay => {}
+            Reply::Close => self.show_invite_modal = false,
+            Reply::Confirm => {
+                if let Ok(code) = invite {
+                    ctx.copy_text(code);
+                    self.ctrl.push_toast("Convite copiado!", false);
+                }
+            }
+        }
+    }
+
+    fn member(
+        &mut self,
+        ui: &mut egui::Ui,
+        member: &sincro_protocol::ApprovedMember,
+        owner: PeerId,
+    ) {
+        let size = vec2(ui.available_width(), 50.);
+        ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
+            if self.ctrl.core.is_owner()
+                && member.peer_id != self.ctrl.core.local_peer_id
+                && button(ui, Look::Danger, None, "Revogar", 34.).clicked()
+            {
+                self.ctrl.revoke_member(member.peer_id);
+            }
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                style::face(ui, self.face_of(member.peer_id), 42.);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 1.;
+                    ui.add_space(5.);
+                    ui.horizontal(|ui| {
+                        if member.peer_id == owner {
+                            ui.label(strong("Dono", 13.).color(style::PEACH));
+                        }
+                        ui.add(Label::new(strong(&member.nickname, 15.5)).truncate());
+                    });
+                    let code = RichText::new(member.peer_id.fingerprint());
+                    let code = code.monospace().size(11.5).color(style::MUTED);
+                    ui.add(Label::new(code).truncate());
+                });
+            });
+        });
+    }
+
+    fn settings_dialog(&mut self, ctx: &egui::Context) {
+        let pages = [Tab::Profile, Tab::Network, Tab::Diagnostics];
+        let names = [
+            (Some(Icon::Users), "Perfil"),
+            (Some(Icon::Screen), "Rede"),
+            (Some(Icon::Gear), "Diagnóstico"),
+        ];
+        let ready = !self.ctrl.settings.nickname.trim().is_empty();
+        let reply = Dialog {
+            id: "configuracoes",
+            title: "Configurações",
+            detail: "Seu perfil, a rede e o diagnóstico.",
+            color: style::MINT,
+            faces: &[Face::Bear],
+            cancel: "Cancelar",
+            action: Some(("Salvar", ready)),
+        }
+        .show(ctx, |ui| {
+            let active = pages
+                .iter()
+                .position(|p| *p == self.settings_tab)
+                .unwrap_or(0);
+            if let Some(i) = tabs(ui, ui.available_width(), &names, active) {
+                self.settings_tab = pages[i];
+            }
+            ui.add_space(18.);
+            // Mesma altura nas três abas, para a janela não pular.
+            ui.set_min_height(300.);
+            match self.settings_tab {
+                Tab::Profile => self.profile_settings(ui),
+                Tab::Network => self.network_settings(ui),
+                Tab::Diagnostics => self.diagnostics(ui),
+            }
+        });
+        match reply {
+            Reply::Stay => {}
+            Reply::Close => {
+                if let Some(mut before) = self.settings_before.take() {
+                    // A escolha de adaptador é aplicada e salva na hora do clique.
+                    let now = &self.ctrl.settings;
+                    before.selected_adapter_name = now.selected_adapter_name.clone();
+                    before.selected_adapter_ip = now.selected_adapter_ip.clone();
+                    self.radmin_path_input = before.radmin_custom_path.clone().unwrap_or_default();
+                    self.ctrl.settings = before;
+                }
+            }
+            Reply::Confirm => {
+                let path = self.radmin_path_input.trim();
+                self.ctrl.settings.radmin_custom_path =
+                    (!path.is_empty()).then(|| path.to_string());
+                self.ctrl.save_settings();
+                self.onboarding_nick = self.ctrl.core.local_nickname.clone();
+                self.ctrl.refresh_vpn();
+                self.settings_before = None;
+            }
+        }
+    }
+
+    fn profile_settings(&mut self, ui: &mut egui::Ui) {
+        row(ui, "Apelido", "", |ui| {
+            ui.add(field(&mut self.ctrl.settings.nickname, "Ex.: Gabriel"));
+        });
+        row(ui, "Qualidade padrão", "", |ui| {
+            quality(ui, &mut self.ctrl.settings.default_preset);
+        });
+        row(ui, "Seu código", "", |ui| {
+            ui.add_space(3.);
+            let code = RichText::new(self.ctrl.core.local_peer_id.fingerprint());
+            ui.label(code.monospace().size(13.).color(style::WARN));
+            ui.label(muted("Seus amigos conferem este código com você.", 14.));
+        });
+        row(ui, "Versão", "", |ui| {
+            ui.horizontal(|ui| {
+                ui.label(format!("Sincro {}", crate::update::CURRENT));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let label = "Verificar atualizações";
+                    if button(ui, Look::Soft, Some(Icon::Refresh), label, 40.).clicked() {
+                        self.updater.check();
+                    }
+                });
+            });
+            if !self.updater.message.is_empty() {
+                ui.label(muted(&self.updater.message, 14.));
+            }
+        });
+        ui.collapsing("Licenças das fontes", |ui| {
+            for (name, license) in [
+                ("Baloo 2", include_str!("../assets/fontes/OFL-Baloo2.txt")),
+                ("Nunito", include_str!("../assets/fontes/OFL-Nunito.txt")),
+            ] {
+                ui.collapsing(name, |ui| {
+                    ui.add(
+                        egui::Label::new(muted(license, 14.))
+                            .wrap()
+                            .selectable(true),
+                    );
+                });
+            }
+        });
+    }
+
+    fn network_settings(&mut self, ui: &mut egui::Ui) {
+        row(ui, "Radmin VPN", "", |ui| {
+            let color = if self.vpn_ready() {
+                style::MINT
+            } else {
+                style::WARN
+            };
+            ui.add_space(8.);
+            ui.label(strong(self.ctrl.vpn_state.label_pt(), 15.).color(color));
+            ui.horizontal_wrapped(|ui| {
+                if self.ctrl.radmin_info.installed {
+                    if button(ui, Look::Soft, None, "Abrir Radmin VPN", 40.).clicked() {
+                        let _ = self.ctrl.launch_radmin();
+                    }
+                } else {
+                    ui.hyperlink_to(
+                        strong("Baixar no site oficial", 15.).color(style::PEACH),
+                        "https://www.radmin-vpn.com/br/",
+                    );
+                }
+                let label = "Verificar de novo";
+                if button(ui, Look::Ghost, Some(Icon::Refresh), label, 40.).clicked() {
+                    self.ctrl.refresh_vpn();
+                }
+            });
+            check(
+                ui,
+                &mut self.ctrl.settings.launch_radmin_on_start,
+                "Abrir o Radmin junto com o Sincro",
+            );
+            check(
+                ui,
+                &mut self.ctrl.settings.enable_udp_discovery,
+                "Procurar amigos na VPN automaticamente",
+            );
+        });
+        row(ui, "Conexão usada", "", |ui| {
+            let adapters: Vec<_> = self
+                .ctrl
+                .adapters
+                .iter()
+                .filter(|a| a.is_up && a.looks_like_vpn)
+                .cloned()
+                .collect();
+            if adapters.is_empty() {
+                ui.add_space(8.);
+                ui.label(muted("Nenhuma VPN ligada foi encontrada.", 14.5));
+            }
+            for adapter in adapters {
+                let selected = self
+                    .ctrl
+                    .active_adapter
+                    .as_ref()
+                    .is_some_and(|a| a.ipv4 == adapter.ipv4);
+                let size = vec2(ui.available_width(), 54.);
+                let ip = adapter.ipv4.to_string();
+                if option(ui, size, None, &adapter.friendly_name, &ip, selected).clicked() {
+                    self.ctrl.select_adapter_manually(adapter);
+                }
+            }
+        });
+        row(ui, "Conectar por IP", "Se um amigo não aparecer", |ui| {
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if button(ui, Look::Soft, None, "Conectar", 44.).clicked() {
+                        let ip = self.manual_ip_input.clone();
+                        self.ctrl.connect_manual_ip(&ip);
+                    }
+                    ui.add(field(&mut self.manual_ip_input, "26.x.x.x"));
+                });
+            });
+        });
+        row(ui, "Local do Radmin", "", |ui| {
+            let hint = "Preencha só se não for encontrado";
+            ui.add(field(&mut self.radmin_path_input, hint));
+        });
+        row(ui, "Portas", "", |ui| {
+            ui.add_space(9.);
+            let settings = &self.ctrl.settings;
+            ui.label(muted(
+                format!(
+                    "UDP {} (descoberta) · UDP {} (QUIC) · TCP {} (reserva)",
+                    settings.discovery_port, settings.quic_port, settings.tcp_fallback_port
+                ),
+                14.,
+            ));
+        });
+    }
+
+    fn diagnostics(&mut self, ui: &mut egui::Ui) {
+        let devices = |list: &[sincro_win::MftDescriptor]| {
+            list.iter()
+                .map(|d| format!("{} ({})", d.name, if d.is_hardware { "HW" } else { "SW" }))
+                .collect::<Vec<_>>()
+        };
+        for (label, note, names) in [
+            (
+                "Envio de vídeo",
+                "Encoders H.264",
+                devices(&self.ctrl.available_encoders),
+            ),
+            (
+                "Recepção de vídeo",
+                "Decoders H.264",
+                devices(&self.ctrl.available_decoders),
+            ),
+        ] {
+            row(ui, label, note, |ui| {
+                ui.add_space(9.);
+                if names.is_empty() {
+                    ui.label(muted("Nenhum encontrado.", 14.5).color(style::WARN));
+                }
+                for name in names {
+                    ui.label(muted(name, 14.5));
+                }
+            });
+        }
+        row(ui, "Registros", "Ficam só neste PC", |ui| {
+            ui.add_space(9.);
+            let path = self.ctrl.logs_dir();
+            ui.label(muted(path.display().to_string(), 14.));
+            if button(ui, Look::Soft, None, "Abrir pasta", 40.).clicked() {
+                let _ = std::process::Command::new("explorer").arg(path).spawn();
+            }
+        });
+    }
+
+    fn new_room_dialog(&mut self, ctx: &egui::Context, mut kind: RoomKind) {
+        let owner = self.ctrl.core.is_owner();
+        let reply = Dialog {
+            id: "nova_sala",
+            title: "Nova sala",
+            detail: if owner {
+                "Escolha o tipo e dê um nome."
+            } else {
+                "Uma sala rápida, que some ao esvaziar."
+            },
+            color: style::MINT,
+            faces: &[Face::Ghost],
+            cancel: "Cancelar",
+            action: Some(("Criar sala", !self.new_room_name.trim().is_empty())),
+        }
+        .show(ctx, |ui| {
+            if owner {
+                row(ui, "Tipo", "", |ui| {
+                    ui.columns(2, |cols| {
+                        for (col, (value, icon, name, detail)) in cols.iter_mut().zip([
+                            (RoomKind::Fixed, Icon::Hash, "Fixa", "fica no grupo"),
+                            (
+                                RoomKind::Temporary,
+                                Icon::Clock,
+                                "Temporária",
+                                "some ao esvaziar",
+                            ),
+                        ]) {
+                            let size = vec2(col.available_width(), 78.);
+                            if option(col, size, Some(icon), name, detail, kind == value).clicked()
+                            {
+                                kind = value;
+                            }
+                        }
+                    });
+                });
+            }
+            row(ui, "Nome da sala", "", |ui| {
+                style::first_field(ui, &mut self.new_room_name, "Ex.: Filme de sexta");
+                ui.label(muted(
+                    if kind == RoomKind::Temporary {
+                        "A sala encerra quando ficar vazia ou quando você sair."
+                    } else {
+                        "Todo mundo do grupo vai ver esta sala."
+                    },
+                    14.,
+                ));
+            });
+        });
+        self.new_room = Some(kind);
+        match reply {
+            Reply::Stay => return,
+            Reply::Close => {}
+            Reply::Confirm => {
+                let name = self.new_room_name.clone();
+                if kind == RoomKind::Fixed {
+                    self.ctrl.create_fixed_room(&name);
+                } else {
+                    self.ctrl.create_temp_room(&name);
+                }
+            }
+        }
+        self.new_room = None;
+    }
+
+    fn rename_dialog(&mut self, ctx: &egui::Context) {
+        let Some((room_id, name)) = &mut self.rename_room_target else {
+            return;
+        };
+        let reply = Dialog {
+            id: "renomear",
+            title: "Renomear sala",
+            detail: "O nome muda para todo o grupo.",
+            color: style::MINT,
+            faces: &[Face::Ghost],
+            cancel: "Cancelar",
+            action: Some(("Salvar nome", !name.trim().is_empty())),
+        }
+        .show(ctx, |ui| {
+            row(ui, "Nome da sala", "", |ui| {
+                style::first_field(ui, name, "Ex.: Jogos");
+            });
+        });
+        if reply == Reply::Confirm {
+            self.ctrl.rename_fixed_room(*room_id, name);
+        }
+        if reply != Reply::Stay {
+            self.rename_room_target = None;
         }
     }
 
@@ -1349,356 +1691,15 @@ impl SincroApp {
         if self.show_share_modal {
             self.share_dialog(ctx);
         }
-        // Invite & Members modal
         if self.show_invite_modal {
-            let mut open = true;
-            egui::Window::new("Convite e Membros do Grupo")
-                .open(&mut open)
-                .collapsible(false)
-                .default_width(500.0)
-                .show(ctx, |ui| {
-                    ui.label(
-                        RichText::new(format!(
-                            "Seu fingerprint: {}",
-                            self.ctrl.core.local_peer_id.fingerprint()
-                        ))
-                        .monospace()
-                        .size(12.0),
-                    );
-                    ui.separator();
-                    match self.ctrl.generate_invite_string() {
-                        Ok(mut inv) => {
-                            ui.label(
-                                "Código de convite (sem senha do Radmin e sem chave privada):",
-                            );
-                            ui.add(
-                                TextEdit::multiline(&mut inv)
-                                    .desired_rows(3)
-                                    .desired_width(f32::INFINITY)
-                                    .interactive(false),
-                            );
-                            if ui.button("Copiar convite").clicked() {
-                                ui.ctx().copy_text(inv);
-                                self.ctrl.push_toast("Convite copiado!", false);
-                            }
-                        }
-                        Err(e) => {
-                            ui.label(RichText::new(e).color(STATUS_WARN));
-                        }
-                    }
-
-                    ui.add_space(10.0);
-                    ui.label(RichText::new("Membros autorizados:").strong());
-                    let members = self
-                        .ctrl
-                        .core
-                        .manifest
-                        .as_ref()
-                        .map(|m| (m.body.owner_id, m.body.members.clone()))
-                        .unwrap_or((self.ctrl.core.local_peer_id, Vec::new()));
-                    for m in members.1 {
-                        ui.horizontal(|ui| {
-                            let role = if m.peer_id == members.0 {
-                                " (proprietário)"
-                            } else {
-                                ""
-                            };
-                            ui.label(format!("{}{role}", m.nickname));
-                            ui.label(
-                                RichText::new(m.peer_id.fingerprint())
-                                    .monospace()
-                                    .size(11.0)
-                                    .color(TEXT_MUTED),
-                            );
-                            if self.ctrl.core.is_owner()
-                                && m.peer_id != self.ctrl.core.local_peer_id
-                                && ui.small_button("Revogar").clicked()
-                            {
-                                self.ctrl.revoke_member(m.peer_id);
-                            }
-                        });
-                    }
-                });
-            if !open {
-                self.show_invite_modal = false;
-            }
+            self.invite_dialog(ctx);
         }
-
-        // Settings & Diagnostics modal
-        if self.show_settings {
-            let mut open = true;
-            egui::Window::new("Configurações e Diagnóstico")
-                .open(&mut open)
-                .collapsible(false)
-                .default_width(540.0)
-                .show(ctx, |ui| {
-                    ScrollArea::vertical().max_height(460.0).show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(format!("Sincro v{}", crate::update::CURRENT));
-                            if ui.button("Verificar atualizações").clicked() {
-                                self.updater.check();
-                            }
-                        });
-                        ui.label(&self.updater.message);
-                        ui.separator();
-                        ui.label(RichText::new("Perfil e Interface").strong());
-                        ui.horizontal(|ui| {
-                            ui.label("Apelido:");
-                            ui.text_edit_singleline(&mut self.ctrl.settings.nickname);
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label("Idioma:");
-                            ui.label("Português do Brasil (pt-BR)");
-                        });
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label("Qualidade padrão");
-                            for p in [
-                                VideoPreset::Economico,
-                                VideoPreset::Leve,
-                                VideoPreset::Padrao,
-                                VideoPreset::Fluido,
-                            ] {
-                                ui.selectable_value(
-                                    &mut self.ctrl.settings.default_preset,
-                                    p,
-                                    p.label(),
-                                );
-                            }
-                        });
-
-                        ui.add_space(8.0);
-                        ui.separator();
-                        ui.label(RichText::new("Radmin VPN e Rede").strong());
-                        ui.label(self.ctrl.vpn_state.label_pt());
-                        ui.horizontal_wrapped(|ui| {
-                            if self.ctrl.radmin_info.installed {
-                                if ui.button("Abrir Radmin VPN").clicked() {
-                                    let _ = self.ctrl.launch_radmin();
-                                }
-                            } else {
-                                ui.hyperlink_to(
-                                    "Baixar Radmin VPN (site oficial)",
-                                    "https://www.radmin-vpn.com/br/",
-                                );
-                            }
-                            if ui.button("Reverificar adaptadores").clicked() {
-                                self.ctrl.refresh_vpn();
-                            }
-                        });
-
-                        ui.checkbox(
-                            &mut self.ctrl.settings.launch_radmin_on_start,
-                            "Abrir Radmin VPN automaticamente ao iniciar (se instalado)",
-                        );
-                        ui.checkbox(
-                            &mut self.ctrl.settings.enable_udp_discovery,
-                            "Descoberta UDP na interface VPN (opcional; fallback IP sempre ativo)",
-                        );
-                        ui.horizontal(|ui| {
-                            ui.label("Caminho manual do Radmin (opcional):");
-                            ui.text_edit_singleline(&mut self.radmin_path_input);
-                        });
-
-                        ui.add_space(10.0);
-                        ui.label(
-                            RichText::new("Conectar por IP VPN (fallback):")
-                                .size(11.5)
-                                .color(TEXT_MUTED),
-                        );
-                        ui.horizontal(|ui| {
-                            ui.add(
-                                TextEdit::singleline(&mut self.manual_ip_input)
-                                    .desired_width(135.0)
-                                    .hint_text("26.x.x.x"),
-                            );
-                            if ui.button("Conectar").clicked() {
-                                let ip = self.manual_ip_input.clone();
-                                self.ctrl.connect_manual_ip(&ip);
-                            }
-                        });
-
-                        ui.label("Adaptador IPv4 selecionado:");
-                        let adapters = self.ctrl.adapters.clone();
-                        for adapter in adapters.into_iter().filter(|a| a.is_up && a.looks_like_vpn)
-                        {
-                            let selected = self
-                                .ctrl
-                                .active_adapter
-                                .as_ref()
-                                .is_some_and(|a| a.ipv4 == adapter.ipv4);
-                            if ui
-                                .selectable_label(
-                                    selected,
-                                    format!("{} — {}", adapter.friendly_name, adapter.ipv4),
-                                )
-                                .clicked()
-                            {
-                                self.ctrl.select_adapter_manually(adapter);
-                            }
-                        }
-
-                        ui.horizontal(|ui| {
-                            ui.label("Portas:");
-                            ui.label(format!(
-                                "UDP {} (descoberta) · UDP {} (QUIC) · TCP {} (fallback)",
-                                self.ctrl.settings.discovery_port,
-                                self.ctrl.settings.quic_port,
-                                self.ctrl.settings.tcp_fallback_port
-                            ));
-                        });
-
-                        ui.add_space(8.0);
-                        ui.separator();
-                        ui.label(RichText::new("Diagnóstico de Hardware (H.264)").strong());
-                        ui.label(
-                            RichText::new(format!(
-                                "Encoders H.264: {}",
-                                self.ctrl
-                                    .available_encoders
-                                    .iter()
-                                    .map(|e| format!(
-                                        "{} ({})",
-                                        e.name,
-                                        if e.is_hardware { "HW" } else { "SW" }
-                                    ))
-                                    .collect::<Vec<_>>()
-                                    .join(", ")
-                            ))
-                            .size(12.0)
-                            .color(TEXT_MUTED),
-                        );
-                        ui.label(
-                            RichText::new(format!(
-                                "Decoders H.264: {}",
-                                self.ctrl
-                                    .available_decoders
-                                    .iter()
-                                    .map(|d| format!(
-                                        "{} ({})",
-                                        d.name,
-                                        if d.is_hardware { "HW" } else { "SW" }
-                                    ))
-                                    .collect::<Vec<_>>()
-                                    .join(", ")
-                            ))
-                            .size(12.0)
-                            .color(TEXT_MUTED),
-                        );
-                        ui.label(
-                            RichText::new(format!(
-                                "Pasta de logs locais: {}",
-                                self.ctrl.logs_dir().display()
-                            ))
-                            .size(12.0)
-                            .color(TEXT_MUTED),
-                        );
-                        if ui.button("Abrir pasta de logs no Explorer").clicked() {
-                            let _ = std::process::Command::new("explorer")
-                                .arg(self.ctrl.logs_dir())
-                                .spawn();
-                        }
-
-                        ui.add_space(10.0);
-                        if primary_button(ui, "Salvar configurações").clicked() {
-                            self.ctrl.settings.radmin_custom_path =
-                                if self.radmin_path_input.trim().is_empty() {
-                                    None
-                                } else {
-                                    Some(self.radmin_path_input.trim().to_string())
-                                };
-                            self.ctrl.save_settings();
-                            self.onboarding_nick = self.ctrl.core.local_nickname.clone();
-                            self.ctrl.refresh_vpn();
-                            self.show_settings = false;
-                        }
-                    });
-                });
-            if !open {
-                self.show_settings = false;
-            }
+        if let Some(kind) = self.new_room {
+            self.new_room_dialog(ctx, kind);
         }
-
-        // Create temporary room modal
-        if self.show_create_temp_modal {
-            let mut open = true;
-            egui::Window::new("Nova sala temporária")
-                .open(&mut open)
-                .collapsible(false)
-                .show(ctx, |ui| {
-                    ui.label("Nome da sala temporária:");
-                    ui.text_edit_singleline(&mut self.new_room_name);
-                    ui.label(
-                        RichText::new(
-                            "Você será o coordenador desta sala. No MVP, ela encerra ao ficar vazia ou quando você sair.",
-                        )
-                        .size(11.5)
-                        .color(TEXT_MUTED),
-                    );
-                    ui.horizontal(|ui| {
-                        if primary_button(ui, "Criar sala").clicked() {
-                            let name = self.new_room_name.clone();
-                            self.ctrl.create_temp_room(&name);
-                            self.show_create_temp_modal = false;
-                        }
-                        if ui.button("Cancelar").clicked() {
-                            self.show_create_temp_modal = false;
-                        }
-                    });
-                });
-            if !open {
-                self.show_create_temp_modal = false;
-            }
-        }
-
-        // Create fixed room modal (owner only)
-        if self.show_create_fixed_modal {
-            let mut open = true;
-            egui::Window::new("Nova sala fixa")
-                .open(&mut open)
-                .collapsible(false)
-                .show(ctx, |ui| {
-                    ui.label("Nome da sala fixa:");
-                    ui.text_edit_singleline(&mut self.new_room_name);
-                    ui.horizontal(|ui| {
-                        if primary_button(ui, "Criar e sincronizar").clicked() {
-                            let name = self.new_room_name.clone();
-                            self.ctrl.create_fixed_room(&name);
-                            self.show_create_fixed_modal = false;
-                        }
-                        if ui.button("Cancelar").clicked() {
-                            self.show_create_fixed_modal = false;
-                        }
-                    });
-                });
-            if !open {
-                self.show_create_fixed_modal = false;
-            }
-        }
-
-        // Rename fixed room modal
-        if let Some((room_id, mut name_buf)) = self.rename_room_target.clone() {
-            let mut open = true;
-            let mut done = false;
-            egui::Window::new("Renomear sala fixa")
-                .open(&mut open)
-                .collapsible(false)
-                .show(ctx, |ui| {
-                    ui.text_edit_singleline(&mut name_buf);
-                    ui.horizontal(|ui| {
-                        if primary_button(ui, "Salvar nome").clicked() {
-                            self.ctrl.rename_fixed_room(room_id, &name_buf);
-                            done = true;
-                        }
-                        if ui.button("Cancelar").clicked() {
-                            done = true;
-                        }
-                    });
-                });
-            if !open || done {
-                self.rename_room_target = None;
-            } else {
-                self.rename_room_target = Some((room_id, name_buf));
-            }
+        self.rename_dialog(ctx);
+        if self.settings_before.is_some() {
+            self.settings_dialog(ctx);
         }
     }
 
@@ -1706,42 +1707,57 @@ impl SincroApp {
         if self.ctrl.toasts.is_empty() {
             return;
         }
+        // Acima das janelinhas, para um erro ao criar ou copiar não ficar escondido.
         egui::Area::new(egui::Id::new("sincro_toasts"))
-            .anchor(egui::Align2::RIGHT_BOTTOM, Vec2::new(-14.0, -14.0))
+            .order(egui::Order::Tooltip)
+            .interactable(false)
+            .anchor(egui::Align2::CENTER_TOP, vec2(0., 16.))
             .show(ctx, |ui| {
-                ui.vertical(|ui| {
-                    for toast in &self.ctrl.toasts {
-                        let bg = if toast.is_error {
-                            Color32::from_rgb(92, 24, 44)
-                        } else {
-                            Color32::from_rgb(38, 41, 52)
-                        };
-                        Frame::NONE
-                            .fill(bg)
-                            .stroke(Stroke::new(
-                                1.0_f32,
-                                if toast.is_error {
-                                    ACCENT_WINE
-                                } else {
-                                    BORDER_SUBTLE
-                                },
-                            ))
-                            .corner_radius(CornerRadius::same(6))
-                            .inner_margin(Margin::symmetric(12, 8))
-                            .show(ui, |ui| {
-                                ui.set_max_width(380.0);
-                                ui.label(RichText::new(&toast.text).color(TEXT_PRIMARY).size(12.5));
+                ui.spacing_mut().item_spacing.y = 8.;
+                for toast in &self.ctrl.toasts {
+                    let (icon, color) = if toast.is_error {
+                        (Icon::Close, style::DANGER)
+                    } else {
+                        (Icon::Check, style::MINT)
+                    };
+                    Frame::NONE
+                        .fill(style::PANEL)
+                        .stroke(Stroke::new(1.5_f32, color))
+                        .corner_radius(16)
+                        .inner_margin(Margin::symmetric(14, 11))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.set_max_width(360.);
+                                let (spot, _) =
+                                    ui.allocate_exact_size(Vec2::splat(20.), egui::Sense::hover());
+                                style::paint_icon(ui, icon, spot.center(), 17., color);
+                                ui.add(Label::new(strong(&toast.text, 14.5)).wrap());
                             });
-                        ui.add_space(4.0);
-                    }
-                });
+                        });
+                }
             });
     }
 
     fn toggle_fullscreen(&mut self, ctx: &egui::Context) {
         self.fullscreen = !self.fullscreen;
-        ctx.send_viewport_cmd(ViewportCommand::Fullscreen(self.fullscreen));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
     }
+}
+
+fn quality(ui: &mut egui::Ui, value: &mut VideoPreset) {
+    ui.columns(PRESETS.len(), |cols| {
+        for (col, preset) in cols.iter_mut().zip(PRESETS) {
+            let size = vec2(col.available_width(), 56.);
+            let lines = format!("{}p", preset.max_dimensions().1);
+            let rate = format!("{} fps", preset.target_fps());
+            if option(col, size, None, &lines, &rate, *value == preset)
+                .on_hover_text(preset.label())
+                .clicked()
+            {
+                *value = preset;
+            }
+        }
+    });
 }
 
 impl eframe::App for SincroApp {
@@ -1757,7 +1773,7 @@ impl eframe::App for SincroApp {
         }
 
         if !self.fullscreen {
-            self.render_top_bar(ctx);
+            self.render_rail(ctx);
         }
 
         if self.ctrl.core.phase == AppPhase::SetupRequired || self.ctrl.core.manifest.is_none() {
@@ -1790,75 +1806,4 @@ impl eframe::App for SincroApp {
         self.ctrl.shutdown();
         self.updater.restart_if_needed();
     }
-}
-
-fn heading(text: &str, size: f32) -> RichText {
-    RichText::new(text)
-        .family(egui::FontFamily::Name("heading".into()))
-        .size(size)
-}
-
-fn primary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
-    ui.add(
-        egui::Button::new(RichText::new(label).color(BG_CANVAS).strong())
-            .fill(PEACH)
-            .min_size(Vec2::new(0., 38.))
-            .corner_radius(CornerRadius::same(6)),
-    )
-}
-
-fn danger_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
-    ui.add(
-        egui::Button::new(RichText::new(label).color(Color32::WHITE).strong())
-            .fill(ACCENT_WINE)
-            .corner_radius(CornerRadius::same(6)),
-    )
-}
-
-fn apply_theme(ctx: &egui::Context) {
-    let mut fonts = egui::FontDefinitions::default();
-    let mut heading = fonts.families[&egui::FontFamily::Proportional].clone();
-    if let Some(bytes) = std::env::var_os("WINDIR")
-        .and_then(|dir| std::fs::read(std::path::PathBuf::from(dir).join("Fonts/seguisb.ttf")).ok())
-    {
-        fonts
-            .font_data
-            .insert("semibold".into(), egui::FontData::from_owned(bytes).into());
-        heading.insert(0, "semibold".into());
-    }
-    fonts
-        .families
-        .insert(egui::FontFamily::Name("heading".into()), heading);
-    ctx.set_fonts(fonts);
-    let mut visuals = egui::Visuals::dark();
-    visuals.window_fill = BG_SIDEBAR;
-    visuals.panel_fill = BG_CANVAS;
-    visuals.faint_bg_color = BG_SURFACE;
-    visuals.extreme_bg_color = Color32::from_rgb(14, 15, 19);
-    visuals.selection.bg_fill = Color32::from_rgb(86, 51, 87);
-    visuals.selection.stroke = Stroke::new(1.0_f32, Color32::WHITE);
-    visuals.widgets.noninteractive.bg_fill = BG_SURFACE;
-    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
-    visuals.widgets.inactive.bg_fill = BG_SURFACE;
-    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
-    visuals.widgets.hovered.bg_fill = Color32::from_rgb(68, 54, 82);
-    visuals.widgets.active.bg_fill = BG_SURFACE;
-    visuals.widgets.inactive.weak_bg_fill = BG_SURFACE;
-    visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(74, 55, 88);
-    visuals.widgets.active.weak_bg_fill = Color32::from_rgb(82, 57, 90);
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1_f32, BORDER_SUBTLE);
-    visuals.window_corner_radius = CornerRadius::same(16);
-    visuals.window_stroke = Stroke::new(1_f32, BORDER_SUBTLE);
-    ctx.set_visuals(visuals);
-
-    let mut style = (*ctx.style()).clone();
-    style.spacing.item_spacing = Vec2::new(8.0, 6.0);
-    style.spacing.button_padding = Vec2::new(10.0, 6.0);
-    style
-        .text_styles
-        .insert(egui::TextStyle::Body, FontId::proportional(14.0));
-    style
-        .text_styles
-        .insert(egui::TextStyle::Button, FontId::proportional(15.));
-    ctx.set_style(style);
 }

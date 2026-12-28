@@ -9,11 +9,11 @@ Windows 11 x64
    As demais usam Entrar com convite. O dono aprova cada novo membro.
 4. Entrem na mesma sala. Uma pessoa escolhe Compartilhar tela e confirma a fonte.
    Os outros clicam para assistir.
-5. Para mudar de grupo, clique em Início e escolha um dos grupos salvos.
+5. Para mudar de grupo, clique no ícone da casa e escolha um dos grupos salvos.
    As redes do Radmin são gerenciadas pelo próprio Radmin.
 
 Se a VPN não aparecer, confira o adaptador em Configurações.
-Se um amigo já aprovado não aparecer, use Conectar por IP VPN com o IP dele no Radmin.
+Se um amigo já aprovado não aparecer, use Conectar por IP com o IP dele no Radmin.
 No Windows 11 N, instale o Media Feature Pack nos recursos opcionais e reinicie.
 
 O Sincro procura atualizações no GitHub ao abrir. Os dados ficam em
