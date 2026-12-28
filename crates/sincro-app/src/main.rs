@@ -8,26 +8,36 @@ use runtime::AppController;
 use ui::SincroApp;
 
 fn main() -> eframe::Result<()> {
-    let ctrl = match AppController::init() {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("Erro ao inicializar Sincro: {e}");
-            std::process::exit(1);
+    if eframe::wgpu::Backends::from_env().is_none() {
+        match run(true) {
+            Err(eframe::Error::Wgpu(err)) => eprintln!("OpenGL indisponível: {err}"),
+            result => return result,
         }
-    };
+    }
+    run(false)
+}
 
-    let options = eframe::NativeOptions {
+fn run(prefer_gl: bool) -> eframe::Result<()> {
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/eclipse.png"))
+        .map_err(|err| eframe::Error::AppCreation(Box::new(err)))?;
+    let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
+            .with_icon(icon)
             .with_title("Sincro — Compartilhamento Privado")
             .with_inner_size([1120.0, 720.0])
             .with_min_inner_size([760.0, 500.0]),
         renderer: eframe::Renderer::Wgpu,
         ..Default::default()
     };
+    if prefer_gl
+        && let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup
+    {
+        setup.instance_descriptor.backends = eframe::wgpu::Backends::GL;
+    }
 
     eframe::run_native(
         "Sincro",
         options,
-        Box::new(move |cc| Ok(Box::new(SincroApp::new(cc, ctrl)))),
+        Box::new(|cc| Ok(Box::new(SincroApp::new(cc, AppController::init()?)))),
     )
 }

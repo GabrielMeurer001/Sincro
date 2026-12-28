@@ -46,6 +46,11 @@ pub struct SincroApp {
 }
 
 impl SincroApp {
+    fn video_active(&self) -> bool {
+        self.ctrl.core.currently_viewing_stream().is_some()
+            || (self.ctrl.local_preview_enabled && self.ctrl.core.active_local_stream().is_some())
+    }
+
     pub fn new(cc: &eframe::CreationContext<'_>, ctrl: AppController) -> Self {
         apply_theme(&cc.egui_ctx);
         let onboarding_nick = ctrl.settings.nickname.clone();
@@ -739,7 +744,7 @@ impl SincroApp {
                 let player_height = (ui.available_height() - footer_reserve).max(180.0);
 
                 let viewing = self.ctrl.core.currently_viewing_stream();
-                let show_video = viewing.is_some() || self.ctrl.local_preview_enabled;
+                let show_video = self.video_active();
 
                 ui.allocate_ui_with_layout(
                     Vec2::new(ui.available_width(), player_height),
@@ -1316,6 +1321,10 @@ impl SincroApp {
 impl eframe::App for SincroApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.ctrl.poll();
+        let video_active = self.video_active();
+        if !video_active {
+            self.video_view.clear();
+        }
 
         if self.fullscreen && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.toggle_fullscreen(ctx);
@@ -1338,8 +1347,7 @@ impl eframe::App for SincroApp {
         self.render_toasts(ctx);
 
         // Smooth repaint cadence: 30-60 Hz while video active, low CPU (~4 Hz) when idle.
-        let video_active =
-            self.ctrl.core.currently_viewing_stream().is_some() || self.ctrl.local_preview_enabled;
+
         ctx.request_repaint_after(if video_active {
             Duration::from_millis(16)
         } else {

@@ -21,7 +21,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::runtime::Runtime;
@@ -184,7 +184,7 @@ impl DecoderWorker {
     }
 
     fn stop(&mut self) {
-        let _ = self.tx.try_send(DecoderInput::Stop);
+        let _ = self.tx.send(DecoderInput::Stop);
         if let Some(j) = self.join.take() {
             let _ = j.join();
         }
@@ -208,8 +208,8 @@ pub struct AppController {
     pub adapters: Vec<NetworkAdapterInfo>,
     pub active_adapter: Option<NetworkAdapterInfo>,
     pub vpn_state: VpnState,
-    pub available_encoders: Vec<MftDescriptor>,
-    pub available_decoders: Vec<MftDescriptor>,
+    pub available_encoders: LazyLock<Vec<MftDescriptor>>,
+    pub available_decoders: LazyLock<Vec<MftDescriptor>>,
     pub video_slot: Arc<VideoSlot>,
     pub metrics: Arc<Mutex<MediaMetrics>>,
     pub toasts: Vec<ToastMessage>,
@@ -222,7 +222,7 @@ pub struct AppController {
     net: Option<PeerNode>,
     net_cmd: Option<mpsc::Sender<NetCommand>>,
     publisher: Option<PublisherHandle>,
-    decoder: DecoderWorker,
+    decoder: Option<DecoderWorker>,
     _log_guard: Option<sincro_core::LogGuard>,
     started_at: Instant,
     last_tick: Instant,
@@ -302,12 +302,8 @@ impl AppController {
         .cloned();
         let vpn_state = VpnProvider::compute_state(&radmin_info, active_adapter.as_ref(), false);
 
-        let available_encoders = list_h264_encoders().unwrap_or_default();
-        let available_decoders = list_h264_decoders().unwrap_or_default();
-
         let video_slot = VideoSlot::new();
         let metrics = Arc::new(Mutex::new(MediaMetrics::default()));
-        let decoder = DecoderWorker::spawn(video_slot.clone(), metrics.clone());
 
         let mut controller = Self {
             rt,
@@ -320,8 +316,8 @@ impl AppController {
             adapters,
             active_adapter,
             vpn_state,
-            available_encoders,
-            available_decoders,
+            available_encoders: LazyLock::new(|| list_h264_encoders().unwrap_or_default()),
+            available_decoders: LazyLock::new(|| list_h264_decoders().unwrap_or_default()),
             video_slot,
             metrics,
             toasts: Vec::new(),
@@ -333,7 +329,7 @@ impl AppController {
             net: None,
             net_cmd: None,
             publisher: None,
-            decoder,
+            decoder: None,
             _log_guard: log_guard,
             started_at: Instant::now(),
             last_tick: Instant::now(),
@@ -935,6 +931,10 @@ impl AppController {
                         subs_c.lock().map(|g| g.clone()).unwrap_or_default();
                     let want_preview = preview_c.load(Ordering::Acquire);
 
+                    if !want_preview {
+                        preview_decoder = None;
+                    }
+
                     // Pause encoding opportunistically when nobody is watching and local preview is off.
                     if current_subs.is_empty() && !want_preview {
                         let _ = slot.take();
@@ -1075,8 +1075,8 @@ impl AppController {
         match self.core.start_viewing(stream_id) {
             Ok(publisher_id) => {
                 self.viewer_publisher = Some(publisher_id);
+                self.decoder = None;
                 self.video_slot.clear();
-                self.decoder.flush();
                 if let Some(cmd) = &self.net_cmd {
                     let _ = cmd.try_send(NetCommand::SetActiveViewStream {
                         stream_id: Some(stream_id),
@@ -1099,7 +1099,7 @@ impl AppController {
             if let Some(cmd) = &self.net_cmd {
                 let _ = cmd.try_send(NetCommand::SetActiveViewStream { stream_id: None });
             }
-            self.decoder.flush();
+            self.decoder = None;
             if !self.local_preview_enabled {
                 self.video_slot.clear();
             }
@@ -1140,15 +1140,19 @@ impl AppController {
         self.toasts
             .retain(|t| t.created_at.elapsed() < Duration::from_secs(7));
 
-        // Drain all pending network events.
-        let mut events = Vec::new();
-        if let Some(net) = self.net.as_mut() {
-            while let Some(ev) = net.try_recv_event() {
-                events.push(ev);
-            }
-        }
-        for ev in events {
+        // Limit work per UI tick without retaining a second batch of video frames.
+        for _ in 0..128 {
+            let Some(ev) = self.net.as_mut().and_then(PeerNode::try_recv_event) else {
+                break;
+            };
             self.handle_net_event(ev);
+        }
+
+        if self.decoder.is_some() && self.core.currently_viewing_stream().is_none() {
+            self.decoder = None;
+            if !self.local_preview_enabled {
+                self.video_slot.clear();
+            }
         }
 
         // Check if publisher capture thread stopped because window/monitor closed.
@@ -1343,12 +1347,15 @@ impl AppController {
                 ) {
                     self.core.view_phase = ViewPhase::Playing(frame.stream_id);
                 }
+
                 if needs_keyframe
                     && self.last_keyframe_req_sent.elapsed()
                         >= Duration::from_millis(MIN_KEYFRAME_INTERVAL_MS)
                 {
                     self.last_keyframe_req_sent = Instant::now();
-                    self.decoder.flush();
+                    if let Some(decoder) = &self.decoder {
+                        decoder.flush();
+                    }
                     self.send_control(
                         from,
                         ControlMessage::KeyframeRequest {
@@ -1357,7 +1364,11 @@ impl AppController {
                         },
                     );
                 }
-                self.decoder.push_frame(frame.data, frame.is_idr);
+                self.decoder
+                    .get_or_insert_with(|| {
+                        DecoderWorker::spawn(self.video_slot.clone(), self.metrics.clone())
+                    })
+                    .push_frame(frame.data, frame.is_idr);
             }
             NetEvent::DiscoveryHint {
                 peer_id,
@@ -1884,7 +1895,7 @@ impl AppController {
             self.broadcast_control(ControlMessage::RoomLeave { room_id });
         }
         self.shutdown_network();
-        self.decoder.stop();
+        self.decoder = None;
         let _ = self.store.save_settings(&self.settings);
         let _ = self.store.save_peers(&self.stored_peers);
         // IMPORTANT: NEVER close or kill Radmin VPN on exit.
@@ -1926,5 +1937,27 @@ impl AppController {
             }
         }
         set.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decoder_shutdown_with_full_queue() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        tx.try_send(DecoderInput::Flush).unwrap();
+        let join = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            assert!(matches!(rx.recv(), Ok(DecoderInput::Flush)));
+            assert!(matches!(
+                rx.recv_timeout(Duration::from_secs(2)),
+                Ok(DecoderInput::Stop)
+            ));
+        });
+        let mut worker = DecoderWorker { tx, join: None };
+        worker.stop();
+        join.join().unwrap();
     }
 }

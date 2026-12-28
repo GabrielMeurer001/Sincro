@@ -25,3 +25,6 @@ sincro-win.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 uuid.workspace = true
+
+[build-dependencies]
+tauri-winres = "0.3.7"
