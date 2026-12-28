@@ -11,3 +11,4 @@ pub use codec::{
 pub use dpapi::{dpapi_protect, dpapi_unprotect, local_app_data_dir};
 pub use vpn::{NetworkAdapterInfo, RadminInstallInfo, VpnProvider, VpnState};
 pub mod audio;
+pub mod window;

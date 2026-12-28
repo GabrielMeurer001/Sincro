@@ -82,6 +82,7 @@ impl SincroApp {
 
     pub fn new(cc: &eframe::CreationContext<'_>, ctrl: AppController) -> Self {
         style::apply(&cc.egui_ctx);
+        sincro_win::window::round_corners(cc);
         let _ = ctrl.video_slot.repaint.set(cc.egui_ctx.clone());
         let onboarding_nick = ctrl.settings.nickname.clone();
         let share_preset = ctrl.settings.default_preset;
@@ -157,16 +158,15 @@ impl SincroApp {
             .exact_width(78.)
             .resizable(false)
             .show_separator_line(false)
-            .frame(
-                Frame::NONE
-                    .fill(style::BG)
-                    .inner_margin(Margin::symmetric(16, 20)),
-            )
+            .frame(Frame::NONE.fill(style::BG).inner_margin(Margin {
+                left: 16,
+                right: 16,
+                top: 6,
+                bottom: 20,
+            }))
             .show(ctx, |ui| {
                 ui.vertical_centered(|ui| {
                     ui.spacing_mut().item_spacing.y = 8.;
-                    ui.image((self.logo.id(), Vec2::splat(40.)));
-                    ui.add_space(14.);
                     let in_group = self.ctrl.core.manifest.is_some();
                     let home = if in_group {
                         "Início: encerra a transmissão e volta aos seus grupos"
@@ -243,7 +243,6 @@ impl SincroApp {
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    self.vpn_status(ui);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let text = if self.ctrl.active_adapter.is_some() {
                             "Você só transmite depois de escolher e confirmar uma tela."
@@ -258,7 +257,7 @@ impl SincroApp {
             .frame(Frame::NONE.fill(style::BG).inner_margin(Margin {
                 left: 30,
                 right: 30,
-                top: 36,
+                top: 12,
                 bottom: 0,
             }))
             .show(ctx, |ui| {
@@ -462,7 +461,7 @@ impl SincroApp {
             .frame(Frame::NONE.fill(style::BG).inner_margin(Margin {
                 left: 4,
                 right: 8,
-                top: 20,
+                top: 8,
                 bottom: 12,
             }))
             .show(ctx, |ui| {
@@ -470,13 +469,6 @@ impl SincroApp {
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 4.;
-                        if let Some(group) = &self.ctrl.core.manifest {
-                            ui.horizontal(|ui| {
-                                ui.add_space(12.);
-                                ui.add(Label::new(heading(&group.body.group_name, 26.)).truncate());
-                            });
-                            ui.add_space(12.);
-                        }
                         self.applicants(ui);
                         self.rooms(ui);
                         ui.add_space(18.);
@@ -779,11 +771,16 @@ impl SincroApp {
         let compact = ctx.screen_rect().width() < 900.;
         let margin = match (self.fullscreen, compact) {
             (true, _) => Margin::same(14),
-            (_, true) => Margin::symmetric(12, 14),
+            (_, true) => Margin {
+                left: 12,
+                right: 12,
+                top: 6,
+                bottom: 14,
+            },
             _ => Margin {
                 left: 16,
                 right: 28,
-                top: 18,
+                top: 8,
                 bottom: 20,
             },
         };
@@ -793,9 +790,8 @@ impl SincroApp {
                 self.config_warning(ui);
                 self.live_banner(ui);
                 match self.ctrl.core.active_room {
-                    Some(room_id) => self.active_room(ui, room_id),
+                    Some(_) => self.active_room(ui),
                     None => {
-                        self.stage_header(ui, "Salas", "");
                         let size = ui.available_size() - vec2(0., 74.);
                         self.cinema(ui, size, None);
                         ui.add_space(14.);
@@ -806,19 +802,115 @@ impl SincroApp {
             });
     }
 
-    fn stage_header(&mut self, ui: &mut egui::Ui, title: &str, detail: &str) {
-        ui.horizontal(|ui| {
-            ui.set_height(44.);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                self.vpn_status(ui);
-                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 14.;
-                    ui.label(heading(title, 30.));
-                    ui.add(Label::new(muted(detail, 15.5)).truncate());
-                });
+    fn header(&mut self, ctx: &egui::Context) {
+        use sincro_win::window::HEADER;
+        egui::TopBottomPanel::top("janela")
+            .exact_height(HEADER)
+            .show_separator_line(false)
+            .frame(Frame::NONE.fill(style::BG))
+            .show(ctx, |ui| {
+                let row = ui.max_rect();
+                let y = row.center().y;
+                let at = |x| egui::pos2(x, y);
+                ui.put(
+                    egui::Rect::from_center_size(at(39.), Vec2::splat(40.)),
+                    egui::Image::new((self.logo.id(), Vec2::splat(40.))),
+                );
+                style::window_buttons(ui);
+                let vpn = egui::Rect::from_center_size(at(row.right() - 218.), vec2(136., 36.));
+                ui.allocate_new_ui(
+                    egui::UiBuilder::new()
+                        .max_rect(vpn)
+                        .layout(Layout::right_to_left(Align::Center)),
+                    |ui| self.vpn_status(ui),
+                );
+                let core = &self.ctrl.core;
+                let group = core.manifest.as_ref().map(|g| g.body.group_name.as_str());
+                let compact = row.width() < 940.;
+                let start = if compact { 230. } else { 330. };
+                style::paint_line(
+                    ui,
+                    group.unwrap_or("Sincro"),
+                    style::title(if compact { 22. } else { 26. }),
+                    style::TEXT,
+                    at(94.),
+                    start - 114.,
+                );
+                if group.is_none() {
+                    return;
+                }
+                let room = core.active_room;
+                let name = room
+                    .and_then(|id| core.room(id))
+                    .map_or("Salas", |r| &r.name);
+                let activity = if let Some(stream) = core.active_local_stream() {
+                    let label = if compact {
+                        "Transmitindo".into()
+                    } else {
+                        format!("Transmitindo · {}p {} FPS", stream.height, stream.fps)
+                    };
+                    Some((label, style::PEACH))
+                } else if core.currently_viewing_stream().is_some() {
+                    let who = self
+                        .ctrl
+                        .viewer_publisher
+                        .and_then(|id| core.peers.get(&id));
+                    Some((
+                        who.map_or_else(
+                            || "Assistindo".into(),
+                            |p| format!("Assistindo {}", p.nickname),
+                        ),
+                        style::MINT,
+                    ))
+                } else {
+                    None
+                };
+                let end = vpn.left() - 8.;
+                let available = end - start;
+                let reserved = if activity.is_some() {
+                    (available * 0.62).min(248.)
+                } else {
+                    0.
+                };
+                let width = style::paint_line(
+                    ui,
+                    name,
+                    style::title(if compact { 23. } else { 30. }),
+                    style::TEXT,
+                    at(start),
+                    available - reserved - 12.,
+                );
+                let mut x = start + width + 14.;
+                if let Some(id) = room {
+                    let count = core.participants_in_room(id).len();
+                    let temporary = if core.temp_rooms.contains_key(&id) {
+                        " · temporária"
+                    } else {
+                        ""
+                    };
+                    if end - x - reserved > 76. {
+                        x += style::paint_line(
+                            ui,
+                            &format!("{count} na sala{temporary}"),
+                            style::bold(15.),
+                            style::MUTED,
+                            at(x),
+                            end - x - reserved,
+                        ) + 20.;
+                    }
+                }
+                if let Some((text, color)) = activity {
+                    ui.painter().circle_filled(at(x + 4.), 4., color);
+                    style::paint_line(
+                        ui,
+                        &text,
+                        style::bold(15.),
+                        color,
+                        at(x + 16.),
+                        end - x - 16.,
+                    );
+                }
             });
-        });
-        ui.add_space(8.);
     }
 
     fn footer_text(ui: &mut egui::Ui, title: &str, detail: &str) {
@@ -829,24 +921,7 @@ impl SincroApp {
         });
     }
 
-    fn active_room(&mut self, ui: &mut egui::Ui, room_id: RoomId) {
-        if !self.fullscreen {
-            let name = match self.ctrl.core.room(room_id) {
-                Some(room) if room.name.chars().count() > 24 => {
-                    room.name.chars().take(23).chain(['…']).collect()
-                }
-                Some(room) => room.name.clone(),
-                None => "Sala".into(),
-            };
-            let people = self.ctrl.core.participants_in_room(room_id).len();
-            let temporary = if self.ctrl.core.temp_rooms.contains_key(&room_id) {
-                " · temporária"
-            } else {
-                ""
-            };
-            self.stage_header(ui, &name, &format!("{people} na sala{temporary}"));
-        }
-
+    fn active_room(&mut self, ui: &mut egui::Ui) {
         let viewing = self.ctrl.core.currently_viewing_stream();
         let show_video = self.video_active();
         let streams: Vec<_> = self
@@ -1763,18 +1838,29 @@ fn quality(ui: &mut egui::Ui, value: &mut VideoPreset) {
 }
 
 impl eframe::App for SincroApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.ctrl.poll();
         let video_active = self.video_active();
         if !video_active {
             self.video_view.clear();
         }
 
-        if self.fullscreen && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if self.fullscreen && (!video_active || ctx.input(|i| i.key_pressed(egui::Key::Escape))) {
             self.toggle_fullscreen(ctx);
         }
 
+        sincro_win::window::frame(
+            frame,
+            if self.fullscreen
+                || ctx.memory(|m| m.top_modal_layer().is_some() || m.any_popup_open())
+            {
+                0.
+            } else {
+                ctx.pixels_per_point()
+            },
+        );
         if !self.fullscreen {
+            self.header(ctx);
             self.render_rail(ctx);
         }
 

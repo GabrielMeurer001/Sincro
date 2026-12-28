@@ -130,7 +130,14 @@ pub fn face(ui: &mut Ui, face: Face, size: f32) {
 }
 
 /// Texto em uma linha, cortado com reticências, alinhado à esquerda e centrado na altura.
-fn paint_line(ui: &Ui, text: &str, font: FontId, color: Color32, left: Pos2, width: f32) -> f32 {
+pub fn paint_line(
+    ui: &Ui,
+    text: &str,
+    font: FontId,
+    color: Color32,
+    left: Pos2,
+    width: f32,
+) -> f32 {
     let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font, color);
     job.wrap = egui::text::TextWrapping::truncate_at_width(width.max(0.));
     let galley = ui.fonts(|f| f.layout_job(job));
@@ -840,6 +847,80 @@ pub fn apply(ctx: &egui::Context) {
         style.text_styles.insert(kind, font);
     }
     ctx.set_style(style);
+}
+
+pub fn window_buttons(ui: &mut Ui) {
+    use egui::ViewportCommand::{Close, Maximized, Minimized};
+    use sincro_win::window::{BUTTON, INSET};
+    let maximized = ui.input(|i| i.viewport().maximized.unwrap_or(false));
+    let zoom = if maximized { "Restaurar" } else { "Maximizar" };
+    let row = ui.max_rect();
+    for (i, (name, cmd)) in [
+        ("Fechar", Close),
+        (zoom, Maximized(!maximized)),
+        ("Minimizar", Minimized(true)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let center = pos2(
+            row.right() - INSET - BUTTON * (i as f32 + 0.5),
+            row.center().y,
+        );
+        let rect = Rect::from_center_size(center, vec2(BUTTON, 36.));
+        let response = ui.interact(rect, ui.id().with(name), Sense::click());
+        describe(&response, WidgetType::Button, true, name);
+        focus_ring(ui, &response, rect, 8);
+        let hover = ui.ctx().animate_bool(response.id, response.hovered());
+        let fill = if i == 0 {
+            Color32::from_rgb(198, 47, 67)
+        } else {
+            SURFACE
+        };
+        let painter = ui.painter();
+        painter.rect_filled(rect, 8, fill.gamma_multiply(hover));
+        let stroke = Stroke::new(1.4_f32, if response.hovered() { TEXT } else { MUTED });
+        match i {
+            0 => {
+                for y in [-5., 5.] {
+                    let d = vec2(5., y);
+                    painter.line_segment([center - d, center + d], stroke);
+                }
+            }
+            1 => {
+                let offset = if maximized {
+                    vec2(1.5, -1.5)
+                } else {
+                    Vec2::ZERO
+                };
+                let square = Rect::from_center_size(
+                    center - offset,
+                    Vec2::splat(if maximized { 9. } else { 11. }),
+                );
+                if maximized {
+                    let back = square.translate(offset * 2.);
+                    painter.line(
+                        vec![
+                            pos2(square.left() + 3., square.top()),
+                            back.left_top(),
+                            back.right_top(),
+                            back.right_bottom(),
+                            pos2(square.right(), back.bottom()),
+                        ],
+                        stroke,
+                    );
+                }
+                painter.rect_stroke(square, 2, stroke, StrokeKind::Middle);
+            }
+            _ => {
+                painter.hline(center.x - 6.0..=center.x + 6., center.y, stroke);
+            }
+        }
+        if response.clicked() {
+            ui.ctx().send_viewport_cmd(cmd);
+        }
+        response.on_hover_text(name);
+    }
 }
 
 #[cfg(test)]

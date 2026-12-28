@@ -25,6 +25,7 @@ fn run(prefer_gl: bool) -> eframe::Result<()> {
     let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_icon(icon)
+            .with_decorations(false)
             .with_title("Sincro — Compartilhamento Privado")
             .with_inner_size([1120.0, 720.0])
             .with_min_inner_size([760.0, 500.0]),

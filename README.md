@@ -12,6 +12,12 @@
 
 ![Sala Jogos com a lista de amigos, a sala ativa em verde e o botão Compartilhar tela no canto inferior direito](media/sala.png)
 
+## Novidades da 0.3.1
+
+![Cabeçalho com a sala Jogos, o indicador Transmitindo em 1080p a 60 FPS e os controles da janela](media/cabecalho.png)
+
+Os controles da janela agora ficam na mesma linha que a sala e o estado da VPN. Arraste o cabeçalho para mover a janela ou clique duas vezes para maximizar e restaurar.
+
 ## Novidades da 0.3.0
 
 - **Vídeo** — O Sincro escolhe os quadros pelo horário de captura. Isso evita que o intervalo mínimo de 16 ms limite o perfil de 60 FPS a 48 FPS em uma fonte regular de 144 Hz. O contador mostra o que foi codificado. Uma tela parada pode gerar menos quadros.
@@ -19,6 +25,8 @@
 - **Atualizações** — A partir desta instalação, o aplicativo exige assinatura Ed25519 para atualizar o executável.
 
 ## Navegação
+
+Ao compartilhar, **Transmitindo** aparece mesmo com a prévia desligada. Quando há espaço, a resolução e os FPS indicam a qualidade configurada. Ao assistir, o cabeçalho identifica quem transmite. A tela cheia oculta o cabeçalho e **Esc** o traz de volta.
 
 Os bichinhos agora identificam grupos e amigos. Na barra à esquerda, a casa leva aos grupos salvos, o ícone de pessoas abre os convites e o último botão abre as configurações. A sala selecionada aparece em verde-menta. Para transmitir, procure o botão pêssego **Compartilhar tela**.
 
