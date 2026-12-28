@@ -280,15 +280,14 @@ fn run_codec_probe() -> Result<(), String> {
 
 fn run_render_probe() -> Result<(), String> {
     println!("=== [E0] render-probe (custo de conversão + preparação ColorImage egui) ===");
-    for (w, h, label) in [(1280u32, 720u32, "720p"), (1920u32, 1080u32, "1080p")] {
-        let mut enc = H264Encoder::new(
-            if w == 1280 {
-                VideoPreset::Leve
-            } else {
-                VideoPreset::Padrao
-            },
-            true,
-        )?;
+    for (w, h, label, preset) in [
+        (1280u32, 720u32, "720p", VideoPreset::Leve),
+        (1920u32, 1080u32, "1080p", VideoPreset::Padrao),
+        (1920, 1080, "Fluido", VideoPreset::Fluido),
+    ] {
+        let mut enc = H264Encoder::new(preset, true)?;
+        let fps = preset.target_fps();
+        let budget = 1000. / f64::from(fps);
         let mut dec = H264Decoder::new()?;
         let bgra = vec![128u8; (w as usize) * (h as usize) * 4];
         let mut last_au = None;
@@ -301,7 +300,7 @@ fn run_render_probe() -> Result<(), String> {
         let au = last_au.ok_or("sem AU para render-probe")?;
         let t0 = Instant::now();
         let mut rendered = 0u32;
-        for _ in 0..30 {
+        for _ in 0..fps {
             for frame in dec.decode_annex_b(&au.data)? {
                 let img = egui::ColorImage::from_rgba_unmultiplied(
                     [frame.width as usize, frame.height as usize],
@@ -314,7 +313,7 @@ fn run_render_probe() -> Result<(), String> {
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
         let avg = ms / rendered.max(1) as f64;
         println!(
-            "{label} ({w}x{h}): {rendered} frames decodificados + NV12->RGBA + ColorImage em {:.1} ms ({avg:.2} ms/frame; orçamento 30fps = 33.3 ms)",
+            "{label} ({w}x{h}): {rendered} frames decodificados + NV12->RGBA + ColorImage em {:.1} ms ({avg:.2} ms/frame; orçamento {fps}fps = {budget:.1} ms)",
             ms
         );
     }

@@ -2,6 +2,7 @@
 
 mod runtime;
 mod ui;
+mod update;
 mod video_view;
 
 use runtime::AppController;

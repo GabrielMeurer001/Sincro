@@ -92,7 +92,6 @@ pub struct PeerRuntime {
 #[derive(Debug, Clone)]
 pub struct TempRoomRuntime {
     pub definition: RoomDefinition,
-    pub coordinator: PeerId,
     pub participants: BTreeSet<PeerId>,
     pub empty_since_ms: Option<u64>,
 }
@@ -182,7 +181,7 @@ impl CoreState {
                 group_id,
                 name: name.to_string(),
                 kind: RoomKind::Fixed,
-                created_by: self.local_peer_id,
+                leader: self.local_peer_id,
                 revision: 1,
             })
             .collect();
@@ -281,6 +280,15 @@ impl CoreState {
             self.pending_applicants.remove(&member.peer_id);
         }
 
+        self.temp_rooms
+            .retain(|_, t| incoming.is_member_approved(t.definition.leader));
+        if self.active_room.is_some_and(|id| {
+            !self.temp_rooms.contains_key(&id)
+                && !incoming.body.fixed_rooms.iter().any(|r| r.room_id == id)
+        }) {
+            self.active_room = None;
+            self.force_stop_share_and_view("Sala encerrada");
+        }
         self.manifest = Some(incoming);
         if self.phase == AppPhase::SetupRequired {
             self.phase = AppPhase::Ready;
@@ -380,6 +388,12 @@ impl CoreState {
             .body
             .clone();
         body.members.retain(|m| m.peer_id != peer_id);
+        for room in &mut body.fixed_rooms {
+            if room.leader == peer_id {
+                room.leader = body.owner_id;
+                room.revision = body.revision + 1;
+            }
+        }
         body.revision += 1;
         body.updated_at_unix = now_unix;
         let signed = SignedGroupManifest::sign(body, owner_key)?;
@@ -412,7 +426,7 @@ impl CoreState {
             group_id: body.group_id,
             name,
             kind: RoomKind::Fixed,
-            created_by: self.local_peer_id,
+            leader: self.local_peer_id,
             revision: next_rev,
         };
         body.fixed_rooms.push(room.clone());
@@ -499,7 +513,7 @@ impl CoreState {
             group_id,
             name,
             kind: RoomKind::Temporary,
-            created_by: self.local_peer_id,
+            leader: self.local_peer_id,
             revision: 1,
         };
         let mut participants = BTreeSet::new();
@@ -508,7 +522,6 @@ impl CoreState {
             def.room_id,
             TempRoomRuntime {
                 definition: def.clone(),
-                coordinator: self.local_peer_id,
                 participants,
                 empty_since_ms: None,
             },
@@ -526,7 +539,16 @@ impl CoreState {
         if room.group_id != manifest.body.group_id || room.kind != RoomKind::Temporary {
             return Err(CoreError::UnauthorizedPeer);
         }
-        if !manifest.is_member_approved(room.created_by) {
+        if !manifest.is_member_approved(room.leader) {
+            return Err(CoreError::UnauthorizedPeer);
+        }
+        if manifest
+            .body
+            .fixed_rooms
+            .iter()
+            .any(|r| r.room_id == room.room_id)
+            || room.revision == u64::MAX
+        {
             return Err(CoreError::UnauthorizedPeer);
         }
         validate_name(&room.name)?;
@@ -535,15 +557,94 @@ impl CoreState {
         }
         self.temp_rooms.entry(room.room_id).or_insert_with(|| {
             let mut participants = BTreeSet::new();
-            participants.insert(room.created_by);
+            participants.insert(room.leader);
             TempRoomRuntime {
-                coordinator: room.created_by,
                 definition: room,
                 participants,
                 empty_since_ms: Some(now_ms),
             }
         });
         Ok(())
+    }
+
+    pub fn room(&self, id: RoomId) -> Option<&RoomDefinition> {
+        self.manifest
+            .as_ref()?
+            .body
+            .fixed_rooms
+            .iter()
+            .find(|r| r.room_id == id)
+            .or_else(|| self.temp_rooms.get(&id).map(|r| &r.definition))
+    }
+
+    pub fn present(&self, id: PeerId, room: RoomId) -> bool {
+        self.manifest
+            .as_ref()
+            .is_some_and(|m| m.is_member_approved(id))
+            && if id == self.local_peer_id {
+                self.active_room == Some(room)
+            } else {
+                self.peers
+                    .get(&id)
+                    .is_some_and(|p| p.status == PeerStatus::Online && p.active_room == Some(room))
+            }
+    }
+
+    pub fn can_stop(&self, from: PeerId, id: RoomId, revision: u64, stream: StreamId) -> bool {
+        self.room(id)
+            .is_some_and(|r| r.leader == from && r.revision == revision)
+            && self.present(from, id)
+            && self.active_room == Some(id)
+            && self
+                .active_local_stream()
+                .is_some_and(|s| s.room_id == id && s.stream_id == stream)
+    }
+
+    pub fn transfer_leader(
+        &mut self,
+        from: PeerId,
+        id: RoomId,
+        revision: u64,
+        next: PeerId,
+        key: &SigningKey,
+        now: u64,
+    ) -> Result<Option<SignedGroupManifest>, CoreError> {
+        let room = self.room(id).ok_or(CoreError::RoomNotFound)?;
+        if room.leader != from
+            || room.revision != revision
+            || from == next
+            || !self.present(from, id)
+            || !self.present(next, id)
+        {
+            return Err(CoreError::UnauthorizedPeer);
+        }
+        if let Some(temp) = self.temp_rooms.get_mut(&id) {
+            temp.definition.revision =
+                revision.checked_add(1).ok_or(CoreError::UnauthorizedPeer)?;
+            temp.definition.leader = next;
+            return Ok(None);
+        }
+        if !self.is_owner() {
+            return Err(CoreError::OwnerRequired);
+        }
+        let mut body = self
+            .manifest
+            .as_ref()
+            .ok_or(CoreError::NoGroup)?
+            .body
+            .clone();
+        let room = body
+            .fixed_rooms
+            .iter_mut()
+            .find(|r| r.room_id == id)
+            .ok_or(CoreError::RoomNotFound)?;
+        body.revision += 1;
+        room.leader = next;
+        room.revision = body.revision;
+        body.updated_at_unix = now;
+        let signed = SignedGroupManifest::sign(body, key)?;
+        self.apply_manifest(signed.clone())?;
+        Ok(Some(signed))
     }
 
     pub fn room_exists(&self, room_id: RoomId) -> bool {
@@ -583,7 +684,7 @@ impl CoreState {
 
         if let Some(tr) = self.temp_rooms.get_mut(&prev) {
             tr.participants.remove(&self.local_peer_id);
-            if tr.coordinator == self.local_peer_id {
+            if tr.definition.leader == self.local_peer_id {
                 let name = tr.definition.name.clone();
                 self.temp_rooms.remove(&prev);
                 return Some(RoomClosedEvent {
@@ -660,6 +761,9 @@ impl CoreState {
         now_ms: u64,
     ) -> Option<RoomClosedEvent> {
         let prev_room = self.peers.get(&peer_id).and_then(|p| p.active_room);
+        if prev_room == room_id {
+            return None;
+        }
         if let Some(peer) = self.peers.get_mut(&peer_id) {
             peer.active_room = room_id;
             if prev_room != room_id {
@@ -675,7 +779,7 @@ impl CoreState {
             && let Some(tr) = self.temp_rooms.get_mut(&old_id)
         {
             tr.participants.remove(&peer_id);
-            if tr.coordinator == peer_id {
+            if tr.definition.leader == peer_id {
                 let name = tr.definition.name.clone();
                 self.temp_rooms.remove(&old_id);
                 if self.active_room == Some(old_id) {
@@ -742,7 +846,7 @@ impl CoreState {
             for peer_id in &newly_offline {
                 tr.participants.remove(peer_id);
             }
-            if newly_offline.contains(&tr.coordinator) {
+            if newly_offline.contains(&tr.definition.leader) {
                 to_remove.push((
                     room_id,
                     tr.definition.name.clone(),
@@ -961,6 +1065,65 @@ impl CoreState {
 mod tests {
     use super::*;
     use rand::rngs::OsRng;
+
+    #[test]
+    fn moderation_requires_current_leader_room_revision_and_stream() {
+        let key = SigningKey::generate(&mut OsRng);
+        let mut app = CoreState::new(key.verifying_key().to_bytes(), "Dono".into());
+        let me = app.local_peer_id;
+        let id = app
+            .create_new_group("Grupo", &key, 1)
+            .unwrap()
+            .body
+            .fixed_rooms[0]
+            .room_id;
+        let pk = SigningKey::generate(&mut OsRng).verifying_key().to_bytes();
+        let other = PeerId::from_public_key(&pk);
+        app.approve_member(other, pk, "Outra", &key, 2).unwrap();
+        app.join_room(id, 1).unwrap();
+        assert!(app.transfer_leader(me, id, 1, other, &key, 3).is_err());
+        app.set_peer_online(other, "Outra".into(), None, 0, Uuid::new_v4(), 2)
+            .unwrap();
+        app.set_peer_room(other, Some(id), 2);
+        let stream = app
+            .start_local_share(VideoPreset::Fluido, 1920, 1080, "Tela".into())
+            .unwrap();
+        assert_eq!(stream.fps, 60);
+        assert!(!app.can_stop(other, id, 1, stream.stream_id));
+        app.transfer_leader(me, id, 1, other, &key, 3)
+            .unwrap()
+            .unwrap()
+            .verify()
+            .unwrap();
+        let rev = app.room(id).unwrap().revision;
+        assert!(app.is_owner() && app.can_stop(other, id, rev, stream.stream_id));
+        assert!(!app.can_stop(other, id, 1, stream.stream_id));
+        assert!(!app.can_stop(other, id, rev, Uuid::new_v4()));
+        assert!(app.transfer_leader(me, id, 1, other, &key, 4).is_err());
+        app.revoke_member(other, &key, 5).unwrap();
+        assert_eq!(app.room(id).unwrap().leader, me);
+        assert!(!app.can_stop(other, id, rev, stream.stream_id));
+    }
+
+    #[test]
+    fn temporary_leader_survives_repeat_presence_and_creator_exit() {
+        let key = SigningKey::generate(&mut OsRng);
+        let mut app = CoreState::new(key.verifying_key().to_bytes(), "Dono".into());
+        app.create_new_group("Grupo", &key, 1).unwrap();
+        let pk = SigningKey::generate(&mut OsRng).verifying_key().to_bytes();
+        let other = PeerId::from_public_key(&pk);
+        app.approve_member(other, pk, "Outra", &key, 2).unwrap();
+        let id = app.create_temp_room("Jogo", 1).unwrap().room_id;
+        app.set_peer_online(other, "Outra".into(), None, 0, Uuid::new_v4(), 2)
+            .unwrap();
+        app.set_peer_room(other, Some(id), 2);
+        app.transfer_leader(app.local_peer_id, id, 1, other, &key, 3)
+            .unwrap();
+        app.set_peer_room(other, Some(id), 4);
+        assert!(app.leave_room(5).is_none());
+        assert_eq!(app.room(id).unwrap().leader, other);
+        assert!(app.set_peer_room(other, None, 6).is_some());
+    }
 
     #[test]
     fn fixed_room_crud_tombstone_and_owner_only() {

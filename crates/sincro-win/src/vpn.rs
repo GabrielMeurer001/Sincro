@@ -125,14 +125,16 @@ impl VpnProvider {
     ) -> Option<&'a NetworkAdapterInfo> {
         if let Some(ip_str) = saved_ip
             && let Ok(ip) = ip_str.parse::<Ipv4Addr>()
-            && let Some(found) = adapters.iter().find(|a| a.is_up && a.ipv4 == ip)
+            && let Some(found) = adapters
+                .iter()
+                .find(|a| a.is_up && a.looks_like_vpn && a.ipv4 == ip)
         {
             return Some(found);
         }
         if let Some(name) = saved_name
             && let Some(found) = adapters
                 .iter()
-                .find(|a| a.is_up && a.friendly_name.eq_ignore_ascii_case(name))
+                .find(|a| a.is_up && a.looks_like_vpn && a.friendly_name.eq_ignore_ascii_case(name))
         {
             return Some(found);
         }
@@ -433,6 +435,22 @@ fn enumerate_adapters_windows() -> Result<Vec<NetworkAdapterInfo>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_ethernet_is_never_a_vpn() {
+        let lan = NetworkAdapterInfo {
+            friendly_name: "Ethernet".into(),
+            description: String::new(),
+            ipv4: Ipv4Addr::new(192, 168, 0, 5),
+            luid: 1,
+            is_up: true,
+            looks_like_radmin: false,
+            looks_like_vpn: false,
+        };
+        assert!(
+            VpnProvider::select_adapter(&[lan], Some("Ethernet"), Some("192.168.0.5")).is_none()
+        );
+    }
 
     #[test]
     fn enumerate_adapters_runs_on_windows() {

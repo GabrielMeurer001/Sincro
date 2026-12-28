@@ -102,25 +102,4 @@ impl VideoView {
 
         response
     }
-
-    pub fn placeholder(ui: &mut egui::Ui, title: &str, subtitle: &str) {
-        let area = ui.available_rect_before_wrap();
-        ui.allocate_rect(area, Sense::hover());
-        let painter = ui.painter_at(area);
-        painter.rect_filled(area, 8.0, Color32::from_rgb(18, 19, 24));
-        painter.text(
-            area.center() - vec2(0.0, 12.0),
-            Align2::CENTER_CENTER,
-            title,
-            FontId::proportional(16.0),
-            Color32::from_rgb(230, 233, 240),
-        );
-        painter.text(
-            area.center() + vec2(0.0, 14.0),
-            Align2::CENTER_CENTER,
-            subtitle,
-            FontId::proportional(13.0),
-            Color32::from_rgb(142, 148, 164),
-        );
-    }
 }

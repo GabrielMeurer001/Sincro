@@ -169,6 +169,20 @@ pub enum ControlMessage {
     ReceiverReport {
         report: ReceiverReportData,
     },
+    Audio {
+        stream_id: StreamId,
+        pcm: bytes::Bytes,
+    },
+    TransferLeader {
+        room_id: RoomId,
+        revision: u64,
+        next: PeerId,
+    },
+    StopBroadcast {
+        room_id: RoomId,
+        revision: u64,
+        stream_id: StreamId,
+    },
 }
 
 pub fn encode_control_frame(env: &ControlEnvelope) -> Result<Vec<u8>, ProtocolError> {
@@ -219,7 +233,14 @@ pub fn decode_control_payload(payload: &[u8]) -> Result<ControlEnvelope, Protoco
             limit: MAX_CONTROL_PAYLOAD_BYTES,
         });
     }
-    postcard::from_bytes(payload).map_err(|e| ProtocolError::Codec(e.to_string()))
+    let env: ControlEnvelope =
+        postcard::from_bytes(payload).map_err(|e| ProtocolError::Codec(e.to_string()))?;
+    if let ControlMessage::Audio { pcm, .. } = &env.message
+        && (pcm.is_empty() || pcm.len() > 3840 || !pcm.len().is_multiple_of(4))
+    {
+        return Err(ProtocolError::LimitExceeded("áudio PCM"));
+    }
+    Ok(env)
 }
 
 pub fn decode_control_frame(frame: &[u8]) -> Result<ControlEnvelope, ProtocolError> {
@@ -239,6 +260,24 @@ pub fn decode_control_frame(frame: &[u8]) -> Result<ControlEnvelope, ProtocolErr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pcm_requires_complete_stereo_frames_and_at_most_twenty_ms() {
+        for size in [0, 3, 4, 1920, 3840, 3844] {
+            let frame = encode_control_frame(&ControlEnvelope {
+                message_id: 1,
+                message: ControlMessage::Audio {
+                    stream_id: uuid::Uuid::new_v4(),
+                    pcm: bytes::Bytes::from(vec![0u8; size]),
+                },
+            })
+            .unwrap();
+            assert_eq!(
+                decode_control_frame(&frame).is_ok(),
+                matches!(size, 4 | 1920 | 3840)
+            );
+        }
+    }
 
     #[test]
     fn control_frame_roundtrip_and_limits() {

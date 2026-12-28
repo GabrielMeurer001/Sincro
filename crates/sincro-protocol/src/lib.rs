@@ -13,7 +13,7 @@ use thiserror::Error;
 use uuid::Uuid;
 
 pub const PROTOCOL_MAJOR: u16 = 1;
-pub const PROTOCOL_MINOR: u16 = 0;
+pub const PROTOCOL_MINOR: u16 = 1;
 
 pub const MAX_GROUP_MEMBERS: usize = 5;
 pub const MAX_VIEWERS_PER_PUBLISHER: usize = 4;
@@ -130,10 +130,10 @@ pub enum VideoPreset {
 impl VideoPreset {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Economico => "Econômico (480p · 15–30 fps)",
+            Self::Economico => "Econômico (480p · 20 fps)",
             Self::Leve => "Leve (720p · 30 fps)",
             Self::Padrao => "Padrão (1080p · 30 fps)",
-            Self::Fluido => "Fluido (1080p · 60 fps · P1)",
+            Self::Fluido => "Fluido (1080p · 60 fps)",
         }
     }
 
@@ -195,7 +195,9 @@ pub struct RoomDefinition {
     pub group_id: GroupId,
     pub name: String,
     pub kind: RoomKind,
-    pub created_by: PeerId,
+    // Preserve JSON compatibility and the original signed postcard field order.
+    #[serde(rename = "created_by")]
+    pub leader: PeerId,
     pub revision: u64,
 }
 
@@ -283,7 +285,10 @@ impl SignedGroupManifest {
             validate_name(&m.nickname)?;
         }
         for r in &self.body.fixed_rooms {
-            if r.group_id != self.body.group_id || r.kind != RoomKind::Fixed {
+            if r.group_id != self.body.group_id
+                || r.kind != RoomKind::Fixed
+                || !self.is_member_approved(r.leader)
+            {
                 return Err(ProtocolError::InvalidSignature);
             }
             validate_name(&r.name)?;
@@ -394,7 +399,7 @@ mod tests {
                 group_id,
                 name: "Geral".into(),
                 kind: RoomKind::Fixed,
-                created_by: owner_id,
+                leader: owner_id,
                 revision: 1,
             }],
             removed_rooms: BTreeMap::new(),

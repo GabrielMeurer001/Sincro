@@ -67,11 +67,17 @@ struct PublisherHandle {
     local_preview: Arc<AtomicBool>,
     subscribers: Arc<Mutex<Vec<PeerId>>>,
     join: Option<JoinHandle<()>>,
+    audio: Option<JoinHandle<Result<(), String>>>,
+    audio_stop: Arc<AtomicBool>,
 }
 
 impl PublisherHandle {
     fn stop(&mut self) {
         self.stop_flag.store(true, Ordering::Release);
+        self.audio_stop.store(true, Ordering::Release);
+        if let Some(j) = self.audio.take() {
+            let _ = j.join();
+        }
         if let Some(j) = self.join.take() {
             let _ = j.join();
         }
@@ -223,6 +229,9 @@ pub struct AppController {
     net_cmd: Option<mpsc::Sender<NetCommand>>,
     publisher: Option<PublisherHandle>,
     decoder: Option<DecoderWorker>,
+    playback: Option<std::sync::mpsc::SyncSender<Vec<u8>>>,
+    pub muted: bool,
+    pub volume: u8,
     _log_guard: Option<sincro_core::LogGuard>,
     started_at: Instant,
     last_tick: Instant,
@@ -233,6 +242,17 @@ pub struct AppController {
     reconnect_backoff: BTreeMap<PeerId, (Instant, u64)>,
     ping_nonce: u64,
     pending_pings: BTreeMap<u64, (PeerId, Instant)>,
+}
+
+fn adjust_volume(pcm: &[u8], volume: u8) -> Vec<u8> {
+    let mut data = pcm.to_vec();
+    if volume < 100 {
+        for sample in data.as_chunks_mut::<2>().0 {
+            let value = i16::from_le_bytes(*sample) as i32;
+            sample.copy_from_slice(&((value * i32::from(volume) / 100) as i16).to_le_bytes());
+        }
+    }
+    data
 }
 
 impl AppController {
@@ -330,6 +350,9 @@ impl AppController {
             net_cmd: None,
             publisher: None,
             decoder: None,
+            playback: None,
+            muted: false,
+            volume: 100,
             _log_guard: log_guard,
             started_at: Instant::now(),
             last_tick: Instant::now(),
@@ -426,6 +449,10 @@ impl AppController {
     }
 
     pub fn select_adapter_manually(&mut self, adapter: NetworkAdapterInfo) {
+        if !adapter.is_up || !adapter.looks_like_vpn {
+            self.push_toast("Escolha um adaptador VPN ativo.", true);
+            return;
+        }
         self.settings.selected_adapter_name = Some(adapter.friendly_name.clone());
         self.settings.selected_adapter_ip = Some(adapter.ipv4.to_string());
         self.active_adapter = Some(adapter);
@@ -473,7 +500,7 @@ impl AppController {
             .block_on(PeerNode::start(key, cfg, approved_keys, allow_applicants))
         {
             Ok(node) => {
-                self.push_toast(format!("Rede ativa em {} (QUIC).", node.quic_addr), false);
+                tracing::info!("Rede QUIC ativa no adaptador VPN");
                 self.net_cmd = Some(node.command_sender());
                 self.net = Some(node);
                 self.connect_known_peers();
@@ -686,6 +713,7 @@ impl AppController {
             Ok(manifest) => {
                 let _ = self.store.save_group(&manifest);
                 self.sync_network_trust();
+                self.sync_publisher_subscribers();
                 if let Some(cmd) = &self.net_cmd {
                     let _ = cmd.try_send(NetCommand::SendControl {
                         to: peer_id,
@@ -724,6 +752,7 @@ impl AppController {
             Ok(manifest) => {
                 let _ = self.store.save_group(&manifest);
                 self.sync_network_trust();
+                self.sync_publisher_subscribers();
                 if let Some(cmd) = &self.net_cmd {
                     let _ = cmd.try_send(NetCommand::BroadcastControl {
                         message: ControlMessage::GroupManifest { manifest },
@@ -781,9 +810,98 @@ impl AppController {
         }
     }
 
+    pub fn pass_leader(&mut self, next: PeerId) {
+        let Some(id) = self.core.active_room else {
+            return;
+        };
+        let Some(room) = self.core.room(id) else {
+            return;
+        };
+        if room.leader != self.core.local_peer_id || !self.core.present(next, id) {
+            return;
+        }
+        let revision = room.revision;
+        let msg = ControlMessage::TransferLeader {
+            room_id: id,
+            revision,
+            next,
+        };
+        if self.core.temp_rooms.contains_key(&id) {
+            if self.apply_leader(self.core.local_peer_id, id, revision, next) {
+                self.broadcast_control(msg);
+            }
+        } else if self.core.is_owner() {
+            self.apply_leader(self.core.local_peer_id, id, revision, next);
+        } else if let Some(owner) = self.core.manifest.as_ref().map(|m| m.body.owner_id) {
+            if self
+                .core
+                .peers
+                .get(&owner)
+                .is_some_and(|p| p.status == PeerStatus::Online)
+            {
+                self.send_control(owner, msg);
+                self.push_toast("Transferência solicitada ao dono do grupo.", false);
+            } else {
+                self.push_toast(
+                    "O dono do grupo precisa estar online para alterar salas fixas.",
+                    true,
+                );
+            }
+        }
+    }
+
+    fn apply_leader(&mut self, from: PeerId, room: RoomId, revision: u64, next: PeerId) -> bool {
+        match self.core.transfer_leader(
+            from,
+            room,
+            revision,
+            next,
+            &self.signing_key,
+            Self::now_unix(),
+        ) {
+            Ok(Some(manifest)) => {
+                if let Err(e) = self.store.save_group(&manifest) {
+                    self.push_toast(format!("Não foi possível salvar a liderança: {e}"), true);
+                }
+                self.broadcast_control(ControlMessage::GroupManifest { manifest });
+            }
+            Ok(None) => {}
+            Err(_) => return false,
+        }
+        if self.core.active_room == Some(room) {
+            self.push_toast("Liderança da sala transferida.", false);
+        }
+        true
+    }
+
+    pub fn cut_stream(&self, target: PeerId) {
+        if let Some(id) = self.core.active_room
+            && let Some(room) = self.core.room(id)
+            && room.leader == self.core.local_peer_id
+            && self.core.present(target, id)
+            && let Some(info) = self
+                .core
+                .peers
+                .get(&target)
+                .and_then(|p| p.publishing.as_ref())
+            && info.room_id == id
+        {
+            self.send_control(
+                target,
+                ControlMessage::StopBroadcast {
+                    room_id: id,
+                    revision: room.revision,
+                    stream_id: info.stream_id,
+                },
+            );
+        }
+    }
+
     pub fn create_temp_room(&mut self, name: &str) {
         match self.core.create_temp_room(name, self.now_ms()) {
             Ok(def) => {
+                self.stop_local_share();
+                self.stop_viewing();
                 self.broadcast_control(ControlMessage::RoomCreated { room: def.clone() });
                 self.broadcast_presence();
                 self.push_toast(format!("Sala temporária '{}' criada.", def.name), false);
@@ -839,6 +957,7 @@ impl AppController {
     }
 
     pub fn refresh_capture_sources(&mut self) {
+        self.share_sources.clear();
         match CaptureSession::list_sources() {
             Ok(sources) => self.share_sources = sources,
             Err(e) => self.push_toast(format!("Falha ao listar telas/janelas: {e}"), true),
@@ -846,7 +965,12 @@ impl AppController {
     }
 
     /// Explicitly starts WGC capture + single H.264 encoder ONLY after user picks source and clicks Confirm.
-    pub fn start_local_share(&mut self, source: CaptureSource, preset: VideoPreset) {
+    pub fn start_local_share(
+        &mut self,
+        source: CaptureSource,
+        preset: VideoPreset,
+        sound: Option<sincro_win::audio::Source>,
+    ) {
         if self.core.active_room.is_none() {
             self.push_toast("Entre em uma sala antes de compartilhar sua tela.", true);
             return;
@@ -913,8 +1037,7 @@ impl AppController {
                 }
 
                 let mut preview_decoder: Option<H264Decoder> = None;
-                let frame_interval =
-                    Duration::from_millis((1000 / preset.target_fps().max(1)) as u64);
+                let frame_interval = Duration::from_secs_f64(1.0 / f64::from(preset.target_fps()));
                 let started = Instant::now();
                 let mut seq = 1u64;
                 let mut fps_win = Instant::now();
@@ -1013,7 +1136,50 @@ impl AppController {
             })
             .ok();
 
+        if join.is_none() {
+            self.core.stop_local_share();
+            self.push_toast("Não foi possível iniciar a captura.", true);
+            return;
+        }
+        let audio_stop = Arc::new(AtomicBool::new(false));
+        let audio = if let (Some(sound), Some(cmd)) = (sound, self.net_cmd.clone()) {
+            let stop = audio_stop.clone();
+            let listeners = subscribers.clone();
+            match std::thread::Builder::new()
+                .name("sincro-som".into())
+                .spawn(move || {
+                    sincro_win::audio::capture(&sound, &stop, |data| {
+                        if let Ok(ids) = listeners.lock()
+                            && !ids.is_empty()
+                        {
+                            let pcm = Bytes::copy_from_slice(data);
+                            for &to in ids.iter() {
+                                if cmd.capacity() > 32 {
+                                    let _ = cmd.try_send(NetCommand::SendControl {
+                                        to,
+                                        message: ControlMessage::Audio {
+                                            stream_id,
+                                            pcm: pcm.clone(),
+                                        },
+                                    });
+                                }
+                            }
+                        }
+                    })
+                    .map_err(|e| e.to_string())
+                }) {
+                Ok(handle) => Some(handle),
+                Err(e) => {
+                    self.push_toast(format!("O som não iniciou: {e}"), true);
+                    None
+                }
+            }
+        } else {
+            None
+        };
         self.publisher = Some(PublisherHandle {
+            audio,
+            audio_stop,
             stop_flag,
             force_idr,
             local_preview,
@@ -1030,6 +1196,18 @@ impl AppController {
             ),
             false,
         );
+    }
+
+    pub fn sending_audio(&self) -> bool {
+        self.publisher
+            .as_ref()
+            .is_some_and(|p| p.audio.is_some() && !p.audio_stop.load(Ordering::Acquire))
+    }
+
+    pub fn stop_audio(&self) {
+        if let Some(p) = &self.publisher {
+            p.audio_stop.store(true, Ordering::Release);
+        }
     }
 
     pub fn set_local_preview(&mut self, enabled: bool) {
@@ -1092,6 +1270,7 @@ impl AppController {
     }
 
     pub fn stop_viewing(&mut self) {
+        self.playback = None;
         if let Some(stream_id) = self.core.stop_viewing() {
             if let Some(pub_id) = self.viewer_publisher.take() {
                 self.send_control(pub_id, ControlMessage::Unsubscribe { stream_id });
@@ -1250,6 +1429,23 @@ impl AppController {
             }
         }
 
+        if self.publisher.is_some() && self.core.active_local_stream().is_none() {
+            self.stop_local_share_internal(false);
+        }
+        if let Some(p) = self.publisher.as_mut()
+            && p.audio.as_ref().is_some_and(|a| a.is_finished())
+            && let Some(thread) = p.audio.take()
+            && !matches!(thread.join(), Ok(Ok(())))
+        {
+            self.push_toast(
+                "Som interrompido. Verifique o aplicativo selecionado e reinicie o compartilhamento.",
+                true,
+            );
+        }
+        if self.muted || self.core.currently_viewing_stream().is_none() || self.sending_audio() {
+            self.playback = None;
+        }
+
         // Monitor network adapter changes every 5s.
         if self.last_adapter_check.elapsed() >= Duration::from_secs(5) {
             self.last_adapter_check = Instant::now();
@@ -1313,6 +1509,7 @@ impl AppController {
                 }
             }
             NetEvent::PeerDisconnected { peer_id, reason } => {
+                self.core.set_peer_room(peer_id, None, self.now_ms());
                 if let Some(peer) = self.core.peers.get_mut(&peer_id) {
                     peer.status = PeerStatus::Offline;
                     peer.active_room = None;
@@ -1338,7 +1535,9 @@ impl AppController {
                 frame,
                 needs_keyframe,
             } => {
-                if self.core.currently_viewing_stream() != Some(frame.stream_id) {
+                if self.viewer_publisher != Some(from)
+                    || self.core.currently_viewing_stream() != Some(frame.stream_id)
+                {
                     return;
                 }
                 if matches!(
@@ -1608,6 +1807,7 @@ impl AppController {
                     Ok(res) if res.updated => {
                         let _ = self.store.save_group(&manifest);
                         self.sync_network_trust();
+                        self.sync_publisher_subscribers();
                         for revoked in res.revoked_peers {
                             if let Some(cmd) = &self.net_cmd {
                                 let _ = cmd.try_send(NetCommand::DisconnectPeer {
@@ -1664,15 +1864,69 @@ impl AppController {
                     );
                 }
             }
+            ControlMessage::Audio { stream_id, pcm } => {
+                if self.muted
+                    || self.sending_audio()
+                    || self.viewer_publisher != Some(from)
+                    || self.core.currently_viewing_stream() != Some(stream_id)
+                    || !self
+                        .core
+                        .active_room
+                        .is_some_and(|id| self.core.present(from, id))
+                {
+                    return;
+                }
+                let tx = self.playback.get_or_insert_with(|| {
+                    let (tx, rx) = std::sync::mpsc::sync_channel(8);
+                    std::thread::spawn(move || {
+                        if let Err(err) = sincro_win::audio::playback(rx) {
+                            tracing::warn!(%err,"saída de som indisponível");
+                        }
+                    });
+                    tx
+                });
+                if let Err(std::sync::mpsc::TrySendError::Disconnected(_)) =
+                    tx.try_send(adjust_volume(&pcm, self.volume))
+                {
+                    self.muted = true;
+                    self.push_toast(
+                        "Não foi possível reproduzir o som. Verifique a saída de áudio.",
+                        true,
+                    );
+                }
+            }
+            ControlMessage::StopBroadcast {
+                room_id,
+                revision,
+                stream_id,
+            } => {
+                if self.core.can_stop(from, room_id, revision, stream_id) {
+                    self.stop_local_share();
+                    self.push_toast("O líder da sala encerrou sua transmissão.", false);
+                }
+            }
+            ControlMessage::TransferLeader {
+                room_id,
+                revision,
+                next,
+            } => {
+                self.apply_leader(from, room_id, revision, next);
+            }
             ControlMessage::RoomCreated { room } => {
+                if room.leader != from {
+                    return;
+                }
                 let _ = self.core.register_remote_temp_room(room, now_ms);
             }
             ControlMessage::RoomSnapshot { temp_rooms } => {
-                for r in temp_rooms {
+                for r in temp_rooms.into_iter().filter(|r| r.leader == from) {
                     let _ = self.core.register_remote_temp_room(r, now_ms);
                 }
             }
             ControlMessage::RoomJoin { room_id, .. } => {
+                if !self.core.room_exists(room_id) {
+                    return;
+                }
                 let _ = self.core.set_peer_room(from, Some(room_id), now_ms);
                 let participants = self
                     .core
@@ -1700,6 +1954,14 @@ impl AppController {
                 self.sync_publisher_subscribers();
             }
             ControlMessage::RoomClosed { room_id, reason } => {
+                if !self
+                    .core
+                    .temp_rooms
+                    .get(&room_id)
+                    .is_some_and(|t| t.definition.leader == from)
+                {
+                    return;
+                }
                 self.core.close_temp_room(room_id, &reason);
                 self.sync_publisher_subscribers();
             }
@@ -1718,12 +1980,20 @@ impl AppController {
                 }
             }
             ControlMessage::StreamAnnounce { info } => {
-                if info.publisher_id == from {
+                if info.publisher_id == from && self.core.present(from, info.room_id) {
                     self.core.set_peer_stream(from, Some(info));
                 }
             }
-            ControlMessage::StreamEnded { .. } => {
-                self.core.set_peer_stream(from, None);
+            ControlMessage::StreamEnded { stream_id, room_id } => {
+                if self
+                    .core
+                    .peers
+                    .get(&from)
+                    .and_then(|p| p.publishing.as_ref())
+                    .is_some_and(|s| s.stream_id == stream_id && s.room_id == room_id)
+                {
+                    self.core.set_peer_stream(from, None);
+                }
             }
             ControlMessage::SubscribeStream { stream_id, room_id } => {
                 match self
@@ -1846,6 +2116,7 @@ impl AppController {
             .core
             .temp_rooms
             .values()
+            .filter(|t| t.definition.leader == self.core.local_peer_id)
             .map(|t| t.definition.clone())
             .collect();
         if !temp_rooms.is_empty() {
@@ -1942,6 +2213,14 @@ impl AppController {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn viewer_volume_scales_signed_stereo() {
+        let pcm = [0, 128, 255, 127];
+        assert_eq!(super::adjust_volume(&pcm, 100), pcm);
+        assert_eq!(super::adjust_volume(&pcm, 50), [0, 192, 255, 63]);
+        assert_eq!(super::adjust_volume(&pcm, 0), [0; 4]);
+    }
+
     use super::*;
 
     #[test]

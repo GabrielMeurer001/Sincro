@@ -124,6 +124,7 @@ pub enum NetCommand {
 
 #[derive(Clone)]
 struct PeerTransportHandle {
+    public_key: [u8; 32],
     control_tx: mpsc::Sender<Vec<u8>>,
     video_tx: mpsc::Sender<OutboundVideoPacket>,
     quic_conn: Option<Connection>,
@@ -397,13 +398,18 @@ impl PeerNode {
                             });
                         }
                         NetCommand::SendControl { to, message } => {
+                            let audio = matches!(message, ControlMessage::Audio { .. });
                             let id_num = msg_seq.fetch_add(1, Ordering::Relaxed);
                             if let Ok(frame) = encode_control_frame(&ControlEnvelope {
                                 message_id: id_num,
                                 message,
                             }) {
                                 let handle = peers.lock().await.get(&to).cloned();
-                                if let Some(h) = handle {
+                                if let Some(h) = handle
+                                    && (!audio
+                                        || (trust.is_approved(&h.public_key)
+                                            && h.control_tx.capacity() > 16))
+                                {
                                     let _ = h.control_tx.try_send(frame);
                                 }
                             }
@@ -414,9 +420,12 @@ impl PeerNode {
                                 message_id: id_num,
                                 message,
                             }) {
-                                let handles: Vec<PeerTransportHandle> =
-                                    peers.lock().await.values().cloned().collect();
-                                for h in handles {
+                                for h in peers
+                                    .lock()
+                                    .await
+                                    .values()
+                                    .filter(|h| trust.is_approved(&h.public_key))
+                                {
                                     let _ = h.control_tx.try_send(frame.clone());
                                 }
                             }
@@ -448,7 +457,9 @@ impl PeerNode {
                             };
                             let guard = peers.lock().await;
                             for viewer in viewers {
-                                if let Some(h) = guard.get(&viewer) {
+                                if let Some(h) = guard.get(&viewer)
+                                    && trust.is_approved(&h.public_key)
+                                {
                                     // Non-blocking try_send: slow viewer drops frames instead of blocking encoder/other viewers.
                                     let _ = h.video_tx.try_send(pkt.clone());
                                 }
@@ -616,6 +627,7 @@ async fn handle_quic_connection(
         if let Some(old) = guard.insert(
             remote_peer_id,
             PeerTransportHandle {
+                public_key: remote_pubkey,
                 control_tx,
                 video_tx,
                 quic_conn: Some(conn.clone()),
@@ -803,6 +815,7 @@ async fn run_tcp_tls_session<S>(
     peers.lock().await.insert(
         remote_peer_id,
         PeerTransportHandle {
+            public_key: remote_pubkey,
             control_tx,
             video_tx,
             quic_conn: None,
@@ -1093,6 +1106,28 @@ mod tests {
             .unwrap();
         assert!(matches!(ev, NetEvent::PeerConnected { .. }));
 
+        assert!(matches!(
+            member.recv_event().await,
+            Some(NetEvent::PeerConnected { .. })
+        ));
+        let stream_id = uuid::Uuid::new_v4();
+        let audio = ControlMessage::Audio {
+            stream_id,
+            pcm: Bytes::from_static(&[1, 2, 3, 4]),
+        };
+        owner
+            .send_command(NetCommand::SendControl {
+                to: member.local_peer_id,
+                message: audio.clone(),
+            })
+            .await
+            .unwrap();
+        let received = tokio::time::timeout(Duration::from_secs(2), member.recv_event())
+            .await
+            .unwrap();
+        assert!(
+            matches!(received,Some(NetEvent::ControlReceived{message:ControlMessage::Audio{stream_id:id,pcm},..}) if id==stream_id && pcm.as_ref()==[1,2,3,4])
+        );
         // Revoke member on owner and disconnect.
         owner
             .send_command(NetCommand::UpdateTrust {
@@ -1102,6 +1137,27 @@ mod tests {
             })
             .await
             .unwrap();
+        owner
+            .send_command(NetCommand::SendControl {
+                to: member.local_peer_id,
+                message: audio,
+            })
+            .await
+            .unwrap();
+        owner
+            .send_command(NetCommand::BroadcastControl {
+                message: ControlMessage::Ping {
+                    nonce: 8,
+                    sent_at_ms: 1,
+                },
+            })
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), member.recv_event())
+                .await
+                .is_err()
+        );
         owner
             .send_command(NetCommand::DisconnectPeer {
                 peer_id: member.local_peer_id,
