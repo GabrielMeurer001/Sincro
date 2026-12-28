@@ -63,3 +63,7 @@ gh release create v0.1.1 .\target\release\sincro.exe --target (git rev-parse HEA
 ```
 
 O anexo precisa se chamar **sincro.exe**. Rascunhos e pré-lançamentos ficam fora da verificação automática.
+
+## Licença
+
+Você pode usar o Sincro sob a [licença MIT](LICENSE-MIT) ou a [licença Apache 2.0](LICENSE-APACHE), à sua escolha.
