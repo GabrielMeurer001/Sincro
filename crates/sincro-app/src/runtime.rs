@@ -1,0 +1,1930 @@
+use crate::video_view::VideoSlot;
+use bytes::Bytes;
+use ed25519_dalek::SigningKey;
+use rand::Rng;
+use sincro_core::{
+    AppPhase, AppSettings, CoreState, DataStore, HEARTBEAT_INTERVAL_MS, PeerStatus,
+    SecretProtector, StoredPeerEntry, StoredPeers, ViewPhase,
+};
+use sincro_net::{NetCommand, NetConfig, NetEvent, PeerNode};
+use sincro_protocol::control::{ControlMessage, PeerEndpointInfo, RoomParticipantInfo};
+use sincro_protocol::{
+    InviteToken, MIN_KEYFRAME_INTERVAL_MS, PROTOCOL_MAJOR, PROTOCOL_MINOR, PeerId, RoomId,
+    StreamId, StreamInfo, VideoPreset,
+};
+use sincro_win::{
+    CaptureSession, CaptureSource, H264Decoder, H264Encoder, MftDescriptor, NetworkAdapterInfo,
+    RadminInstallInfo, VpnProvider, VpnState, dpapi_protect, dpapi_unprotect, list_h264_decoders,
+    list_h264_encoders, local_app_data_dir,
+};
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::runtime::Runtime;
+use tokio::sync::mpsc;
+
+pub struct WindowsDpapiProtector;
+
+impl SecretProtector for WindowsDpapiProtector {
+    fn protect(&self, plaintext: &[u8]) -> Result<Vec<u8>, String> {
+        dpapi_protect(plaintext)
+    }
+    fn unprotect(&self, ciphertext: &[u8]) -> Result<Vec<u8>, String> {
+        dpapi_unprotect(ciphertext)
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct MediaMetrics {
+    pub encoder_name: String,
+    pub encoder_hardware: bool,
+    pub decoder_name: String,
+    pub decoder_hardware: bool,
+    pub tx_fps: f32,
+    pub tx_kbps: u32,
+    pub rx_fps: f32,
+    pub rx_width: u32,
+    pub rx_height: u32,
+    pub rx_frames_decoded: u64,
+    pub rx_frames_dropped: u64,
+    pub rx_bytes: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct ToastMessage {
+    pub text: String,
+    pub is_error: bool,
+    pub created_at: Instant,
+}
+
+struct PublisherHandle {
+    stop_flag: Arc<AtomicBool>,
+    force_idr: Arc<AtomicBool>,
+    local_preview: Arc<AtomicBool>,
+    subscribers: Arc<Mutex<Vec<PeerId>>>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl PublisherHandle {
+    fn stop(&mut self) {
+        self.stop_flag.store(true, Ordering::Release);
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+    }
+}
+
+impl Drop for PublisherHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+struct DecoderWorker {
+    tx: std::sync::mpsc::SyncSender<DecoderInput>,
+    join: Option<JoinHandle<()>>,
+}
+
+enum DecoderInput {
+    Frame { data: Bytes, is_idr: bool },
+    Flush,
+    Stop,
+}
+
+impl DecoderWorker {
+    fn spawn(slot: Arc<VideoSlot>, metrics: Arc<Mutex<MediaMetrics>>) -> Self {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<DecoderInput>(8);
+        let join = std::thread::Builder::new()
+            .name("sincro-h264-decoder".into())
+            .spawn(move || {
+                let mut decoder: Option<H264Decoder> = None;
+                let mut waiting_idr = true;
+                let mut fps_window_start = Instant::now();
+                let mut fps_counter = 0u32;
+
+                while let Ok(msg) = rx.recv() {
+                    match msg {
+                        DecoderInput::Stop => break,
+                        DecoderInput::Flush => {
+                            if let Some(dec) = decoder.as_mut() {
+                                dec.flush();
+                            }
+                            waiting_idr = true;
+                        }
+                        DecoderInput::Frame { data, is_idr } => {
+                            if waiting_idr && !is_idr {
+                                if let Ok(mut m) = metrics.lock() {
+                                    m.rx_frames_dropped += 1;
+                                }
+                                continue;
+                            }
+                            if decoder.is_none() {
+                                match H264Decoder::new() {
+                                    Ok(dec) => {
+                                        if let Ok(mut m) = metrics.lock() {
+                                            m.decoder_name = dec.name().to_string();
+                                            m.decoder_hardware = dec.is_hardware();
+                                        }
+                                        decoder = Some(dec);
+                                    }
+                                    Err(e) => {
+                                        tracing::error!(err = %e, "falha ao inicializar decoder H.264");
+                                        continue;
+                                    }
+                                }
+                            }
+                            if is_idr {
+                                waiting_idr = false;
+                            }
+                            if let Some(dec) = decoder.as_mut() {
+                                match dec.decode_annex_b(&data) {
+                                    Ok(frames) => {
+                                        for f in frames {
+                                            slot.put_rgba(f.width, f.height, &f.rgba);
+                                            fps_counter += 1;
+                                            if let Ok(mut m) = metrics.lock() {
+                                                m.rx_width = f.width;
+                                                m.rx_height = f.height;
+                                                m.rx_frames_decoded += 1;
+                                                m.rx_bytes += data.len() as u64;
+                                                let elapsed = fps_window_start.elapsed().as_secs_f32();
+                                                if elapsed >= 1.0 {
+                                                    m.rx_fps = fps_counter as f32 / elapsed;
+                                                    fps_counter = 0;
+                                                    fps_window_start = Instant::now();
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Err(e) => {
+                                        tracing::warn!(err = %e, "erro ao decodificar frame H.264; aguardando IDR");
+                                        dec.flush();
+                                        waiting_idr = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            })
+            .ok();
+        Self { tx, join }
+    }
+
+    fn push_frame(&self, data: Bytes, is_idr: bool) {
+        let _ = self.tx.try_send(DecoderInput::Frame { data, is_idr });
+    }
+
+    fn flush(&self) {
+        let _ = self.tx.try_send(DecoderInput::Flush);
+    }
+
+    fn stop(&mut self) {
+        let _ = self.tx.try_send(DecoderInput::Stop);
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+    }
+}
+
+impl Drop for DecoderWorker {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+pub struct AppController {
+    rt: Runtime,
+    store: DataStore,
+    signing_key: SigningKey,
+    pub settings: AppSettings,
+    pub stored_peers: StoredPeers,
+    pub core: CoreState,
+    pub radmin_info: RadminInstallInfo,
+    pub adapters: Vec<NetworkAdapterInfo>,
+    pub active_adapter: Option<NetworkAdapterInfo>,
+    pub vpn_state: VpnState,
+    pub available_encoders: Vec<MftDescriptor>,
+    pub available_decoders: Vec<MftDescriptor>,
+    pub video_slot: Arc<VideoSlot>,
+    pub metrics: Arc<Mutex<MediaMetrics>>,
+    pub toasts: Vec<ToastMessage>,
+    pub config_warning: Option<String>,
+    pub local_preview_enabled: bool,
+    pub pending_invite_sent: Option<InviteToken>,
+    pub viewer_publisher: Option<PeerId>,
+    pub share_sources: Vec<CaptureSource>,
+
+    net: Option<PeerNode>,
+    net_cmd: Option<mpsc::Sender<NetCommand>>,
+    publisher: Option<PublisherHandle>,
+    decoder: DecoderWorker,
+    _log_guard: Option<sincro_core::LogGuard>,
+    started_at: Instant,
+    last_tick: Instant,
+    last_heartbeat_sent: Instant,
+    last_adapter_check: Instant,
+    last_keyframe_req_sent: Instant,
+    last_keyframe_req_received: BTreeMap<PeerId, Instant>,
+    reconnect_backoff: BTreeMap<PeerId, (Instant, u64)>,
+    ping_nonce: u64,
+    pending_pings: BTreeMap<u64, (PeerId, Instant)>,
+}
+
+impl AppController {
+    pub fn init() -> Result<Self, String> {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| format!("Falha ao iniciar runtime Tokio: {e}"))?;
+
+        let data_dir = local_app_data_dir();
+        let store = DataStore::new(data_dir).map_err(|e| e.to_string())?;
+        let log_guard = sincro_core::init_logging(&store.logs_dir());
+
+        let mut config_warning = None;
+        let settings = match store.load_settings() {
+            Ok(Some(s)) => s,
+            Ok(None) => AppSettings::default(),
+            Err(e) => {
+                config_warning = Some(format!(
+                    "Configuração anterior inválida foi preservada em disco: {e}. Ajuste e salve novamente."
+                ));
+                AppSettings::default()
+            }
+        };
+
+        let signing_key = store
+            .load_or_create_identity(&WindowsDpapiProtector)
+            .map_err(|e| format!("Erro na identidade local (DPAPI): {e}"))?;
+        let pub_key = signing_key.verifying_key().to_bytes();
+
+        let stored_peers = store.load_peers().unwrap_or_default();
+        let mut core = CoreState::new(pub_key, settings.nickname.clone());
+
+        match store.load_group() {
+            Ok(Some(manifest)) => {
+                if let Err(e) = core.apply_manifest(manifest) {
+                    config_warning = Some(format!("Manifesto local inválido: {e}"));
+                    core.phase = AppPhase::SetupRequired;
+                } else {
+                    core.phase = AppPhase::Ready;
+                }
+            }
+            Ok(None) => {
+                core.phase = AppPhase::SetupRequired;
+            }
+            Err(e) => {
+                config_warning = Some(format!("Manifesto local corrompido (preservado): {e}"));
+                core.phase = AppPhase::SetupRequired;
+            }
+        }
+
+        // Hydrate cached endpoints from peers.json.
+        for (peer_id, entry) in &stored_peers.peers {
+            if let Some(p) = core.peers.get_mut(peer_id) {
+                p.endpoint = entry.quic_addr;
+                p.tcp_port = entry.tcp_port;
+            }
+        }
+
+        let radmin_info = VpnProvider::inspect_installation(settings.radmin_custom_path.as_deref());
+        let adapters = VpnProvider::enumerate_adapters().unwrap_or_default();
+        let active_adapter = VpnProvider::select_adapter(
+            &adapters,
+            settings.selected_adapter_name.as_deref(),
+            settings.selected_adapter_ip.as_deref(),
+        )
+        .cloned();
+        let vpn_state = VpnProvider::compute_state(&radmin_info, active_adapter.as_ref(), false);
+
+        let available_encoders = list_h264_encoders().unwrap_or_default();
+        let available_decoders = list_h264_decoders().unwrap_or_default();
+
+        let video_slot = VideoSlot::new();
+        let metrics = Arc::new(Mutex::new(MediaMetrics::default()));
+        let decoder = DecoderWorker::spawn(video_slot.clone(), metrics.clone());
+
+        let mut controller = Self {
+            rt,
+            store,
+            signing_key,
+            settings,
+            stored_peers,
+            core,
+            radmin_info,
+            adapters,
+            active_adapter,
+            vpn_state,
+            available_encoders,
+            available_decoders,
+            video_slot,
+            metrics,
+            toasts: Vec::new(),
+            config_warning,
+            local_preview_enabled: false,
+            pending_invite_sent: None,
+            viewer_publisher: None,
+            share_sources: Vec::new(),
+            net: None,
+            net_cmd: None,
+            publisher: None,
+            decoder,
+            _log_guard: log_guard,
+            started_at: Instant::now(),
+            last_tick: Instant::now(),
+            last_heartbeat_sent: Instant::now(),
+            last_adapter_check: Instant::now(),
+            last_keyframe_req_sent: Instant::now() - Duration::from_secs(10),
+            last_keyframe_req_received: BTreeMap::new(),
+            reconnect_backoff: BTreeMap::new(),
+            ping_nonce: 1,
+            pending_pings: BTreeMap::new(),
+        };
+
+        // Respect user consent preference to launch Radmin on start if installed and stopped.
+        if controller.settings.launch_radmin_on_start
+            && controller.radmin_info.installed
+            && !controller.radmin_info.running
+        {
+            let _ = controller.launch_radmin();
+        }
+
+        if controller.active_adapter.is_some() {
+            controller.restart_network();
+        }
+
+        Ok(controller)
+    }
+
+    pub fn logs_dir(&self) -> PathBuf {
+        self.store.logs_dir()
+    }
+
+    pub fn now_ms(&self) -> u64 {
+        self.started_at.elapsed().as_millis() as u64
+    }
+
+    pub fn now_unix() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs()
+    }
+
+    pub fn push_toast(&mut self, text: impl Into<String>, is_error: bool) {
+        let text = text.into();
+        if is_error {
+            tracing::warn!("{text}");
+        } else {
+            tracing::info!("{text}");
+        }
+        self.toasts.push(ToastMessage {
+            text,
+            is_error,
+            created_at: Instant::now(),
+        });
+        if self.toasts.len() > 6 {
+            self.toasts.remove(0);
+        }
+    }
+
+    pub fn refresh_vpn(&mut self) {
+        let prev_ip = self.active_adapter.as_ref().map(|a| a.ipv4);
+        self.radmin_info =
+            VpnProvider::inspect_installation(self.settings.radmin_custom_path.as_deref());
+        self.adapters = VpnProvider::enumerate_adapters().unwrap_or_default();
+        self.active_adapter = VpnProvider::select_adapter(
+            &self.adapters,
+            self.settings.selected_adapter_name.as_deref(),
+            self.settings.selected_adapter_ip.as_deref(),
+        )
+        .cloned();
+        let new_ip = self.active_adapter.as_ref().map(|a| a.ipv4);
+        let any_online = self
+            .core
+            .peers
+            .values()
+            .any(|p| p.status == PeerStatus::Online);
+        self.vpn_state =
+            VpnProvider::compute_state(&self.radmin_info, self.active_adapter.as_ref(), any_online);
+
+        if prev_ip != new_ip {
+            if new_ip.is_none() {
+                // VPN/adapter disappeared: stop local capture immediately and never auto-resume!
+                self.stop_local_share_internal(false);
+                self.core.on_vpn_disconnected();
+                self.shutdown_network();
+                self.push_toast(
+                    "Adaptador VPN desconectado. Transmissão interrompida por segurança.",
+                    true,
+                );
+            } else {
+                self.restart_network();
+            }
+        }
+    }
+
+    pub fn select_adapter_manually(&mut self, adapter: NetworkAdapterInfo) {
+        self.settings.selected_adapter_name = Some(adapter.friendly_name.clone());
+        self.settings.selected_adapter_ip = Some(adapter.ipv4.to_string());
+        self.active_adapter = Some(adapter);
+        let _ = self.store.save_settings(&self.settings);
+        self.restart_network();
+        self.refresh_vpn();
+    }
+
+    pub fn launch_radmin(&mut self) -> Result<(), String> {
+        match VpnProvider::open_client(self.settings.radmin_custom_path.as_deref()) {
+            Ok(true) => {
+                self.vpn_state = VpnState::Starting;
+                self.push_toast("Radmin VPN iniciado. Conecte-se à rede do grupo.", false);
+                Ok(())
+            }
+            Ok(false) => {
+                self.push_toast("Radmin VPN já está em execução.", false);
+                Ok(())
+            }
+            Err(e) => {
+                self.push_toast(e.clone(), true);
+                Err(e)
+            }
+        }
+    }
+
+    pub fn restart_network(&mut self) {
+        self.shutdown_network();
+        let Some(adapter) = &self.active_adapter else {
+            return;
+        };
+        let approved_keys = self.approved_public_keys();
+        let allow_applicants = self.core.is_owner();
+        let cfg = NetConfig {
+            bind_ip: adapter.ipv4,
+            quic_port: self.settings.quic_port,
+            tcp_fallback_port: self.settings.tcp_fallback_port,
+            discovery_port: self.settings.discovery_port,
+            enable_udp_discovery: self.settings.enable_udp_discovery,
+            group_id: self.core.group_id(),
+        };
+        let key = self.signing_key.clone();
+        match self
+            .rt
+            .block_on(PeerNode::start(key, cfg, approved_keys, allow_applicants))
+        {
+            Ok(node) => {
+                self.push_toast(format!("Rede ativa em {} (QUIC).", node.quic_addr), false);
+                self.net_cmd = Some(node.command_sender());
+                self.net = Some(node);
+                self.connect_known_peers();
+            }
+            Err(e) => {
+                self.vpn_state = VpnState::Error(e.to_string());
+                self.push_toast(
+                    format!(
+                        "Não foi possível abrir portas em {}: {e}. Verifique se outra instância está rodando ou ajuste as portas em Configurações.",
+                        adapter.ipv4
+                    ),
+                    true,
+                );
+            }
+        }
+    }
+
+    fn shutdown_network(&mut self) {
+        if let Some(cmd) = self.net_cmd.take() {
+            let _ = cmd.try_send(NetCommand::Shutdown);
+        }
+        self.net = None;
+    }
+
+    fn approved_public_keys(&self) -> Vec<[u8; 32]> {
+        self.core
+            .manifest
+            .as_ref()
+            .map(|m| m.body.members.iter().map(|u| u.public_key).collect())
+            .unwrap_or_default()
+    }
+
+    fn sync_network_trust(&self) {
+        if let Some(cmd) = &self.net_cmd {
+            let _ = cmd.try_send(NetCommand::UpdateTrust {
+                approved_keys: self.approved_public_keys(),
+                allow_applicants: self.core.is_owner(),
+                group_id: self.core.group_id(),
+            });
+        }
+    }
+
+    pub fn save_settings(&mut self) {
+        self.core.local_nickname = self.settings.nickname.trim().to_string();
+        if let Err(e) = self.store.save_settings(&self.settings) {
+            self.push_toast(format!("Erro ao salvar configurações: {e}"), true);
+        } else {
+            self.push_toast("Configurações salvas.", false);
+        }
+    }
+
+    pub fn create_group(&mut self, group_name: &str, nickname: &str) {
+        self.settings.nickname = nickname.trim().to_string();
+        self.core.local_nickname = self.settings.nickname.clone();
+        match self
+            .core
+            .create_new_group(group_name, &self.signing_key, Self::now_unix())
+        {
+            Ok(manifest) => {
+                let _ = self.store.save_settings(&self.settings);
+                let _ = self.store.save_group(&manifest);
+                self.sync_network_trust();
+                self.push_toast(
+                    format!(
+                        "Grupo '{}' criado com 3 salas fixas.",
+                        manifest.body.group_name
+                    ),
+                    false,
+                );
+            }
+            Err(e) => self.push_toast(format!("Erro ao criar grupo: {e}"), true),
+        }
+    }
+
+    pub fn generate_invite_string(&self) -> Result<String, String> {
+        let manifest = self.core.manifest.as_ref().ok_or("Nenhum grupo ativo")?;
+        let ip = self
+            .active_adapter
+            .as_ref()
+            .map(|a| a.ipv4)
+            .ok_or("Selecione um adaptador VPN antes de gerar o convite")?;
+        let quic_port = self
+            .net
+            .as_ref()
+            .map(|n| n.quic_addr.port())
+            .unwrap_or(self.settings.quic_port);
+        let token = InviteToken {
+            version: PROTOCOL_MAJOR,
+            group_id: manifest.body.group_id,
+            group_name: manifest.body.group_name.clone(),
+            owner_id: manifest.body.owner_id,
+            owner_public_key: manifest.body.owner_public_key,
+            bootstrap_addr: SocketAddr::new(IpAddr::V4(ip), quic_port),
+            tcp_fallback_port: self.settings.tcp_fallback_port,
+        };
+        token.encode_string().map_err(|e| e.to_string())
+    }
+
+    pub fn join_with_invite(&mut self, invite_str: &str, nickname: &str) {
+        self.settings.nickname = nickname.trim().to_string();
+        self.core.local_nickname = self.settings.nickname.clone();
+        let _ = self.store.save_settings(&self.settings);
+
+        let token = match InviteToken::decode_string(invite_str) {
+            Ok(t) => t,
+            Err(e) => {
+                self.push_toast(format!("Convite inválido: {e}"), true);
+                return;
+            }
+        };
+        if self.net.is_none() {
+            self.restart_network();
+        }
+        let Some(cmd) = &self.net_cmd else {
+            self.push_toast(
+                "Selecione um adaptador VPN ativo antes de entrar no grupo.",
+                true,
+            );
+            return;
+        };
+        self.pending_invite_sent = Some(token.clone());
+        let tcp_addr = SocketAddr::new(token.bootstrap_addr.ip(), token.tcp_fallback_port);
+        let _ = cmd.try_send(NetCommand::ConnectPeer {
+            addr: token.bootstrap_addr,
+            expected_key: Some(token.owner_public_key),
+            tcp_fallback: Some(tcp_addr),
+        });
+        self.push_toast(
+            format!(
+                "Conectando ao proprietário de '{}' ({}) para aprovação...",
+                token.group_name,
+                token.owner_id.fingerprint()
+            ),
+            false,
+        );
+    }
+
+    pub fn connect_manual_ip(&mut self, ip_text: &str) {
+        let trimmed = ip_text.trim();
+        let addr: SocketAddr = if trimmed.contains(':') {
+            match trimmed.parse() {
+                Ok(a) => a,
+                Err(_) => {
+                    self.push_toast(
+                        "Endereço inválido. Use IP (ex.: 26.x.x.x) ou IP:porta.",
+                        true,
+                    );
+                    return;
+                }
+            }
+        } else {
+            match trimmed.parse::<Ipv4Addr>() {
+                Ok(ip) => SocketAddr::new(IpAddr::V4(ip), self.settings.quic_port),
+                Err(_) => {
+                    self.push_toast("IPv4 inválido. Exemplo: 26.10.20.30", true);
+                    return;
+                }
+            }
+        };
+        let Some(cmd) = &self.net_cmd else {
+            self.push_toast(
+                "Rede local inativa. Selecione o adaptador VPN primeiro.",
+                true,
+            );
+            return;
+        };
+        let tcp_fallback = SocketAddr::new(addr.ip(), self.settings.tcp_fallback_port);
+        let _ = cmd.try_send(NetCommand::ConnectPeer {
+            addr,
+            expected_key: None,
+            tcp_fallback: Some(tcp_fallback),
+        });
+        self.push_toast(format!("Tentando conexão autenticada com {addr}..."), false);
+    }
+
+    pub fn connect_known_peers(&self) {
+        let Some(cmd) = &self.net_cmd else {
+            return;
+        };
+        let Some(manifest) = &self.core.manifest else {
+            return;
+        };
+        for peer in self.core.peers.values() {
+            if peer.status == PeerStatus::Online {
+                continue;
+            }
+            if let Some(addr) = peer.endpoint {
+                let expected = manifest.member_public_key(peer.peer_id);
+                let tcp = SocketAddr::new(addr.ip(), peer.tcp_port);
+                let _ = cmd.try_send(NetCommand::ConnectPeer {
+                    addr,
+                    expected_key: expected,
+                    tcp_fallback: Some(tcp),
+                });
+            }
+        }
+    }
+
+    pub fn approve_applicant(&mut self, peer_id: PeerId) {
+        let Some(app) = self.core.pending_applicants.remove(&peer_id) else {
+            return;
+        };
+        match self.core.approve_member(
+            app.peer_id,
+            app.public_key,
+            &app.nickname,
+            &self.signing_key,
+            Self::now_unix(),
+        ) {
+            Ok(manifest) => {
+                let _ = self.store.save_group(&manifest);
+                self.sync_network_trust();
+                if let Some(cmd) = &self.net_cmd {
+                    let _ = cmd.try_send(NetCommand::SendControl {
+                        to: peer_id,
+                        message: ControlMessage::MemberApproved {
+                            manifest: manifest.clone(),
+                        },
+                    });
+                    let _ = cmd.try_send(NetCommand::BroadcastControl {
+                        message: ControlMessage::GroupManifest { manifest },
+                    });
+                }
+                self.push_toast(
+                    format!("Membro '{}' aprovado no grupo.", app.nickname),
+                    false,
+                );
+            }
+            Err(e) => self.push_toast(format!("Erro ao aprovar membro: {e}"), true),
+        }
+    }
+
+    pub fn reject_applicant(&mut self, peer_id: PeerId) {
+        self.core.pending_applicants.remove(&peer_id);
+        if let Some(cmd) = &self.net_cmd {
+            let _ = cmd.try_send(NetCommand::DisconnectPeer {
+                peer_id,
+                reason: "Pedido recusado".into(),
+            });
+        }
+    }
+
+    pub fn revoke_member(&mut self, peer_id: PeerId) {
+        match self
+            .core
+            .revoke_member(peer_id, &self.signing_key, Self::now_unix())
+        {
+            Ok(manifest) => {
+                let _ = self.store.save_group(&manifest);
+                self.sync_network_trust();
+                if let Some(cmd) = &self.net_cmd {
+                    let _ = cmd.try_send(NetCommand::BroadcastControl {
+                        message: ControlMessage::GroupManifest { manifest },
+                    });
+                    let _ = cmd.try_send(NetCommand::DisconnectPeer {
+                        peer_id,
+                        reason: "Membro revogado".into(),
+                    });
+                }
+                self.push_toast("Acesso do membro revogado e propagado.", false);
+            }
+            Err(e) => self.push_toast(format!("Erro ao revogar membro: {e}"), true),
+        }
+    }
+
+    pub fn create_fixed_room(&mut self, name: &str) {
+        match self
+            .core
+            .create_fixed_room(name, &self.signing_key, Self::now_unix())
+        {
+            Ok((room, manifest)) => {
+                let _ = self.store.save_group(&manifest);
+                self.broadcast_control(ControlMessage::GroupManifest { manifest });
+                self.push_toast(format!("Sala fixa '{}' criada.", room.name), false);
+            }
+            Err(e) => self.push_toast(format!("Erro ao criar sala fixa: {e}"), true),
+        }
+    }
+
+    pub fn rename_fixed_room(&mut self, room_id: RoomId, new_name: &str) {
+        match self
+            .core
+            .rename_fixed_room(room_id, new_name, &self.signing_key, Self::now_unix())
+        {
+            Ok(manifest) => {
+                let _ = self.store.save_group(&manifest);
+                self.broadcast_control(ControlMessage::GroupManifest { manifest });
+                self.push_toast("Sala fixa renomeada.", false);
+            }
+            Err(e) => self.push_toast(format!("Erro ao renomear sala: {e}"), true),
+        }
+    }
+
+    pub fn delete_fixed_room(&mut self, room_id: RoomId) {
+        match self
+            .core
+            .delete_fixed_room(room_id, &self.signing_key, Self::now_unix())
+        {
+            Ok(manifest) => {
+                let _ = self.store.save_group(&manifest);
+                self.broadcast_control(ControlMessage::GroupManifest { manifest });
+                self.push_toast("Sala fixa excluída.", false);
+            }
+            Err(e) => self.push_toast(format!("Erro ao excluir sala: {e}"), true),
+        }
+    }
+
+    pub fn create_temp_room(&mut self, name: &str) {
+        match self.core.create_temp_room(name, self.now_ms()) {
+            Ok(def) => {
+                self.broadcast_control(ControlMessage::RoomCreated { room: def.clone() });
+                self.broadcast_presence();
+                self.push_toast(format!("Sala temporária '{}' criada.", def.name), false);
+            }
+            Err(e) => self.push_toast(format!("Erro ao criar sala temporária: {e}"), true),
+        }
+    }
+
+    pub fn join_room(&mut self, room_id: RoomId) {
+        let prev_stream = self.core.active_local_stream().cloned();
+        if prev_stream.is_some() {
+            self.stop_local_share();
+        }
+        self.stop_viewing();
+        match self.core.join_room(room_id, self.now_ms()) {
+            Ok(closed_opt) => {
+                if let Some(closed) = closed_opt {
+                    self.broadcast_control(ControlMessage::RoomClosed {
+                        room_id: closed.room_id,
+                        reason: closed.reason,
+                    });
+                }
+                self.broadcast_control(ControlMessage::RoomJoin {
+                    room_id,
+                    session_id: self.core.local_session_id,
+                });
+                self.broadcast_presence();
+            }
+            Err(e) => self.push_toast(format!("Não foi possível entrar na sala: {e}"), true),
+        }
+    }
+
+    pub fn leave_room(&mut self) {
+        let prev_room = self.core.active_room;
+        self.stop_local_share();
+        self.stop_viewing();
+        if let Some(closed) = self.core.leave_room(self.now_ms()) {
+            self.broadcast_control(ControlMessage::RoomClosed {
+                room_id: closed.room_id,
+                reason: closed.reason.clone(),
+            });
+            self.push_toast(
+                format!(
+                    "Sala temporária '{}' encerrada ({}).",
+                    closed.room_name, closed.reason
+                ),
+                false,
+            );
+        } else if let Some(room_id) = prev_room {
+            self.broadcast_control(ControlMessage::RoomLeave { room_id });
+        }
+        self.broadcast_presence();
+    }
+
+    pub fn refresh_capture_sources(&mut self) {
+        match CaptureSession::list_sources() {
+            Ok(sources) => self.share_sources = sources,
+            Err(e) => self.push_toast(format!("Falha ao listar telas/janelas: {e}"), true),
+        }
+    }
+
+    /// Explicitly starts WGC capture + single H.264 encoder ONLY after user picks source and clicks Confirm.
+    pub fn start_local_share(&mut self, source: CaptureSource, preset: VideoPreset) {
+        if self.core.active_room.is_none() {
+            self.push_toast("Entre em uma sala antes de compartilhar sua tela.", true);
+            return;
+        }
+        self.stop_local_share();
+
+        let (w, h) = preset.fit_even_dimensions(
+            if source.width > 0 { source.width } else { 1920 },
+            if source.height > 0 {
+                source.height
+            } else {
+                1080
+            },
+        );
+        let info = match self
+            .core
+            .start_local_share(preset, w, h, source.name.clone())
+        {
+            Ok(i) => i,
+            Err(e) => {
+                self.push_toast(format!("Não foi possível iniciar transmissão: {e}"), true);
+                return;
+            }
+        };
+
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let force_idr = Arc::new(AtomicBool::new(true));
+        let local_preview = Arc::new(AtomicBool::new(self.local_preview_enabled));
+        let subscribers = Arc::new(Mutex::new(Vec::<PeerId>::new()));
+
+        let stop_c = stop_flag.clone();
+        let idr_c = force_idr.clone();
+        let preview_c = local_preview.clone();
+        let subs_c = subscribers.clone();
+        let net_cmd = self.net_cmd.clone();
+        let preview_slot = self.video_slot.clone();
+        let metrics = self.metrics.clone();
+        let capture_cursor = self.settings.capture_cursor;
+        let stream_id = info.stream_id;
+        let config_epoch = info.config_epoch;
+
+        let join = std::thread::Builder::new()
+            .name("sincro-wgc-publisher".into())
+            .spawn(move || {
+                let mut capture =
+                    match CaptureSession::start(&source, capture_cursor, preset.target_fps()) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            tracing::error!(err = %e, "falha ao iniciar WGC");
+                            return;
+                        }
+                    };
+                let slot = capture.slot();
+                let mut encoder = match H264Encoder::new(preset, true) {
+                    Ok(enc) => enc,
+                    Err(e) => {
+                        tracing::error!(err = %e, "falha ao abrir encoder H.264");
+                        return;
+                    }
+                };
+                if let Ok(mut m) = metrics.lock() {
+                    m.encoder_name = encoder.name().to_string();
+                    m.encoder_hardware = encoder.is_hardware();
+                }
+
+                let mut preview_decoder: Option<H264Decoder> = None;
+                let frame_interval =
+                    Duration::from_millis((1000 / preset.target_fps().max(1)) as u64);
+                let started = Instant::now();
+                let mut seq = 1u64;
+                let mut fps_win = Instant::now();
+                let mut frames_in_win = 0u32;
+                let mut bytes_in_win = 0usize;
+
+                while !stop_c.load(Ordering::Acquire) {
+                    if slot.is_closed() {
+                        tracing::info!("fonte de captura fechada pelo sistema");
+                        break;
+                    }
+                    let loop_start = Instant::now();
+                    let current_subs: Vec<PeerId> =
+                        subs_c.lock().map(|g| g.clone()).unwrap_or_default();
+                    let want_preview = preview_c.load(Ordering::Acquire);
+
+                    // Pause encoding opportunistically when nobody is watching and local preview is off.
+                    if current_subs.is_empty() && !want_preview {
+                        let _ = slot.take();
+                        std::thread::sleep(Duration::from_millis(40));
+                        continue;
+                    }
+
+                    let Some(frame) = slot.take() else {
+                        std::thread::sleep(Duration::from_millis(4));
+                        continue;
+                    };
+
+                    if idr_c.swap(false, Ordering::AcqRel) {
+                        encoder.request_keyframe();
+                    }
+
+                    match encoder.encode_bgra(&frame.bgra, frame.width, frame.height) {
+                        Ok(aus) => {
+                            for au in aus {
+                                let shared = Arc::new(au.data);
+                                bytes_in_win += shared.len();
+                                frames_in_win += 1;
+
+                                if !current_subs.is_empty()
+                                    && let Some(cmd) = &net_cmd
+                                {
+                                    let _ = cmd.try_send(NetCommand::FanoutVideo {
+                                        viewers: current_subs.clone(),
+                                        stream_id,
+                                        epoch: config_epoch,
+                                        frame_seq: seq,
+                                        capture_pts_us: started.elapsed().as_micros() as u64,
+                                        is_idr: au.is_idr,
+                                        has_sps_pps: au.has_sps_pps,
+                                        access_unit: shared.clone(),
+                                    });
+                                }
+
+                                if want_preview {
+                                    if preview_decoder.is_none() {
+                                        preview_decoder = H264Decoder::new().ok();
+                                    }
+                                    if let Some(dec) = preview_decoder.as_mut()
+                                        && let Ok(decoded) = dec.decode_annex_b(shared.as_ref())
+                                    {
+                                        for df in decoded {
+                                            preview_slot.put_rgba(df.width, df.height, &df.rgba);
+                                        }
+                                    }
+                                }
+                                seq += 1;
+                            }
+                        }
+                        Err(e) => {
+                            tracing::warn!(err = %e, "erro no encoder H.264");
+                        }
+                    }
+
+                    let elapsed = fps_win.elapsed().as_secs_f32();
+                    if elapsed >= 1.0 {
+                        if let Ok(mut m) = metrics.lock() {
+                            m.tx_fps = frames_in_win as f32 / elapsed;
+                            m.tx_kbps = ((bytes_in_win as f32 * 8.0) / elapsed / 1000.0) as u32;
+                        }
+                        frames_in_win = 0;
+                        bytes_in_win = 0;
+                        fps_win = Instant::now();
+                    }
+
+                    let spent = loop_start.elapsed();
+                    if spent < frame_interval {
+                        std::thread::sleep(frame_interval - spent);
+                    }
+                }
+                capture.stop();
+            })
+            .ok();
+
+        self.publisher = Some(PublisherHandle {
+            stop_flag,
+            force_idr,
+            local_preview,
+            subscribers,
+            join,
+        });
+
+        self.broadcast_control(ControlMessage::StreamAnnounce { info: info.clone() });
+        self.push_toast(
+            format!(
+                "Transmitindo '{}' ({}).",
+                info.source_label,
+                info.preset.label()
+            ),
+            false,
+        );
+    }
+
+    pub fn set_local_preview(&mut self, enabled: bool) {
+        self.local_preview_enabled = enabled;
+        if let Some(p) = &self.publisher {
+            p.local_preview.store(enabled, Ordering::Release);
+            if enabled {
+                p.force_idr.store(true, Ordering::Release);
+            }
+        }
+        if !enabled && self.core.currently_viewing_stream().is_none() {
+            self.video_slot.clear();
+        }
+    }
+
+    pub fn stop_local_share(&mut self) {
+        self.stop_local_share_internal(true);
+    }
+
+    fn stop_local_share_internal(&mut self, announce: bool) {
+        if let Some(mut handle) = self.publisher.take() {
+            handle.stop();
+        }
+        if let Some(prev) = self.core.stop_local_share()
+            && announce
+        {
+            self.broadcast_control(ControlMessage::StreamEnded {
+                stream_id: prev.stream_id,
+                room_id: prev.room_id,
+            });
+            self.push_toast("Transmissão encerrada.", false);
+        }
+        if self.core.currently_viewing_stream().is_none() {
+            self.video_slot.clear();
+        }
+    }
+
+    pub fn watch_stream(&mut self, stream_id: StreamId) {
+        self.stop_viewing();
+        let Some(room_id) = self.core.active_room else {
+            return;
+        };
+        match self.core.start_viewing(stream_id) {
+            Ok(publisher_id) => {
+                self.viewer_publisher = Some(publisher_id);
+                self.video_slot.clear();
+                self.decoder.flush();
+                if let Some(cmd) = &self.net_cmd {
+                    let _ = cmd.try_send(NetCommand::SetActiveViewStream {
+                        stream_id: Some(stream_id),
+                    });
+                    let _ = cmd.try_send(NetCommand::SendControl {
+                        to: publisher_id,
+                        message: ControlMessage::SubscribeStream { stream_id, room_id },
+                    });
+                }
+            }
+            Err(e) => self.push_toast(format!("Erro ao assistir transmissão: {e}"), true),
+        }
+    }
+
+    pub fn stop_viewing(&mut self) {
+        if let Some(stream_id) = self.core.stop_viewing() {
+            if let Some(pub_id) = self.viewer_publisher.take() {
+                self.send_control(pub_id, ControlMessage::Unsubscribe { stream_id });
+            }
+            if let Some(cmd) = &self.net_cmd {
+                let _ = cmd.try_send(NetCommand::SetActiveViewStream { stream_id: None });
+            }
+            self.decoder.flush();
+            if !self.local_preview_enabled {
+                self.video_slot.clear();
+            }
+        }
+    }
+
+    fn send_control(&self, to: PeerId, message: ControlMessage) {
+        if let Some(cmd) = &self.net_cmd {
+            let _ = cmd.try_send(NetCommand::SendControl { to, message });
+        }
+    }
+
+    fn broadcast_control(&self, message: ControlMessage) {
+        if let Some(cmd) = &self.net_cmd {
+            let _ = cmd.try_send(NetCommand::BroadcastControl { message });
+        }
+    }
+
+    fn broadcast_presence(&self) {
+        self.broadcast_control(ControlMessage::PresenceUpdate {
+            peer_id: self.core.local_peer_id,
+            nickname: self.core.local_nickname.clone(),
+            active_room: self.core.active_room,
+        });
+    }
+
+    fn sync_publisher_subscribers(&self) {
+        if let Some(pub_h) = &self.publisher
+            && let Ok(mut g) = pub_h.subscribers.lock()
+        {
+            *g = self.core.local_subscribers.iter().copied().collect();
+        }
+    }
+
+    /// Called on every UI frame (non-blocking) to drain network events and run periodic timers.
+    pub fn poll(&mut self) {
+        // Expire old toasts.
+        self.toasts
+            .retain(|t| t.created_at.elapsed() < Duration::from_secs(7));
+
+        // Drain all pending network events.
+        let mut events = Vec::new();
+        if let Some(net) = self.net.as_mut() {
+            while let Some(ev) = net.try_recv_event() {
+                events.push(ev);
+            }
+        }
+        for ev in events {
+            self.handle_net_event(ev);
+        }
+
+        // Check if publisher capture thread stopped because window/monitor closed.
+        if let Some(pub_h) = &self.publisher
+            && pub_h.join.as_ref().is_some_and(|j| j.is_finished())
+        {
+            self.stop_local_share();
+            self.push_toast(
+                "A fonte capturada foi fechada; transmissão encerrada.",
+                false,
+            );
+        }
+
+        // Periodic 1s core tick.
+        if self.last_tick.elapsed() >= Duration::from_secs(1) {
+            self.last_tick = Instant::now();
+            let now_ms = self.now_ms();
+            let closed = self.core.tick(now_ms);
+            for ev in closed {
+                self.push_toast(
+                    format!("Sala '{}' encerrada: {}", ev.room_name, ev.reason),
+                    false,
+                );
+            }
+            self.sync_publisher_subscribers();
+            let any_online = self
+                .core
+                .peers
+                .values()
+                .any(|p| p.status == PeerStatus::Online);
+            self.vpn_state = VpnProvider::compute_state(
+                &self.radmin_info,
+                self.active_adapter.as_ref(),
+                any_online,
+            );
+        }
+
+        // Heartbeat every 3s + exponential reconnect to known offline peers.
+        if self.last_heartbeat_sent.elapsed() >= Duration::from_millis(HEARTBEAT_INTERVAL_MS) {
+            self.last_heartbeat_sent = Instant::now();
+            let online_ids: Vec<PeerId> = self
+                .core
+                .peers
+                .values()
+                .filter(|p| matches!(p.status, PeerStatus::Online | PeerStatus::Suspect))
+                .map(|p| p.peer_id)
+                .collect();
+            for peer_id in online_ids {
+                self.ping_nonce = self.ping_nonce.wrapping_add(1);
+                let nonce = self.ping_nonce;
+                self.pending_pings.insert(nonce, (peer_id, Instant::now()));
+                self.send_control(
+                    peer_id,
+                    ControlMessage::Ping {
+                        nonce,
+                        sent_at_ms: self.now_ms(),
+                    },
+                );
+            }
+            // Prune stale pings.
+            self.pending_pings
+                .retain(|_, (_, at)| at.elapsed() < Duration::from_secs(20));
+
+            // Exponential reconnect (1-15s with jitter) for offline approved peers.
+            let now = Instant::now();
+            let mut rng = rand::thread_rng();
+            let offline_targets: Vec<(PeerId, SocketAddr, u16)> = self
+                .core
+                .peers
+                .values()
+                .filter(|p| p.status == PeerStatus::Offline)
+                .filter_map(|p| p.endpoint.map(|ep| (p.peer_id, ep, p.tcp_port)))
+                .collect();
+            for (peer_id, addr, tcp_port) in offline_targets {
+                let entry = self.reconnect_backoff.entry(peer_id).or_insert((now, 1));
+                if now >= entry.0 {
+                    let expected = self
+                        .core
+                        .manifest
+                        .as_ref()
+                        .and_then(|m| m.member_public_key(peer_id));
+                    if let Some(cmd) = &self.net_cmd {
+                        let _ = cmd.try_send(NetCommand::ConnectPeer {
+                            addr,
+                            expected_key: expected,
+                            tcp_fallback: Some(SocketAddr::new(addr.ip(), tcp_port)),
+                        });
+                    }
+                    let next_secs = (entry.1 * 2).min(15);
+                    let jitter_ms = rng.gen_range(0..500);
+                    entry.1 = next_secs;
+                    entry.0 =
+                        now + Duration::from_secs(next_secs) + Duration::from_millis(jitter_ms);
+                }
+            }
+        }
+
+        // Monitor network adapter changes every 5s.
+        if self.last_adapter_check.elapsed() >= Duration::from_secs(5) {
+            self.last_adapter_check = Instant::now();
+            self.refresh_vpn();
+        }
+    }
+
+    fn handle_net_event(&mut self, ev: NetEvent) {
+        match ev {
+            NetEvent::PeerConnected {
+                peer_id,
+                public_key,
+                remote_addr,
+                transport,
+                ..
+            } => {
+                self.reconnect_backoff.remove(&peer_id);
+                // If we are joining via invite, send MemberInvite to owner!
+                if let Some(invite) = &self.pending_invite_sent
+                    && invite.owner_public_key == public_key
+                {
+                    self.send_control(
+                        peer_id,
+                        ControlMessage::MemberInvite {
+                            group_id: invite.group_id,
+                            applicant_peer_id: self.core.local_peer_id,
+                            applicant_public_key: self.core.local_public_key,
+                            nickname: self.core.local_nickname.clone(),
+                        },
+                    );
+                    return;
+                }
+                if let Some(manifest) = &self.core.manifest
+                    && manifest.is_member_approved(peer_id)
+                {
+                    let quic_port = self
+                        .net
+                        .as_ref()
+                        .map(|n| n.quic_addr.port())
+                        .unwrap_or(self.settings.quic_port);
+                    self.send_control(
+                        peer_id,
+                        ControlMessage::Hello {
+                            protocol_major: PROTOCOL_MAJOR,
+                            protocol_minor: PROTOCOL_MINOR,
+                            group_id: manifest.body.group_id,
+                            peer_id: self.core.local_peer_id,
+                            session_id: self.core.local_session_id,
+                            nickname: self.core.local_nickname.clone(),
+                            quic_port,
+                            tcp_port: self.settings.tcp_fallback_port,
+                            manifest_revision: manifest.body.revision,
+                            supports_datagrams: transport == "QUIC",
+                        },
+                    );
+                    self.remember_peer_endpoint(
+                        peer_id,
+                        remote_addr,
+                        self.settings.tcp_fallback_port,
+                    );
+                }
+            }
+            NetEvent::PeerDisconnected { peer_id, reason } => {
+                if let Some(peer) = self.core.peers.get_mut(&peer_id) {
+                    peer.status = PeerStatus::Offline;
+                    peer.active_room = None;
+                    peer.publishing = None;
+                }
+                self.core.remove_viewer_subscriber(peer_id);
+                self.sync_publisher_subscribers();
+                if self.viewer_publisher == Some(peer_id) {
+                    self.viewer_publisher = None;
+                    self.core.view_phase =
+                        ViewPhase::Ended(format!("Emissor desconectado ({reason})"));
+                }
+            }
+            NetEvent::ControlReceived {
+                from,
+                from_public_key,
+                message,
+            } => {
+                self.handle_control_message(from, from_public_key, message);
+            }
+            NetEvent::VideoFrameReceived {
+                from,
+                frame,
+                needs_keyframe,
+            } => {
+                if self.core.currently_viewing_stream() != Some(frame.stream_id) {
+                    return;
+                }
+                if matches!(
+                    self.core.view_phase,
+                    ViewPhase::Subscribing(_) | ViewPhase::Buffering(_)
+                ) {
+                    self.core.view_phase = ViewPhase::Playing(frame.stream_id);
+                }
+                if needs_keyframe
+                    && self.last_keyframe_req_sent.elapsed()
+                        >= Duration::from_millis(MIN_KEYFRAME_INTERVAL_MS)
+                {
+                    self.last_keyframe_req_sent = Instant::now();
+                    self.decoder.flush();
+                    self.send_control(
+                        from,
+                        ControlMessage::KeyframeRequest {
+                            stream_id: frame.stream_id,
+                            reason: "perda de pacote".into(),
+                        },
+                    );
+                }
+                self.decoder.push_frame(frame.data, frame.is_idr);
+            }
+            NetEvent::DiscoveryHint {
+                peer_id,
+                addr,
+                tcp_port,
+            } => {
+                // Only connect if peer is already approved in our manifest and currently offline.
+                let is_approved_offline = self
+                    .core
+                    .manifest
+                    .as_ref()
+                    .is_some_and(|m| m.is_member_approved(peer_id))
+                    && self
+                        .core
+                        .peers
+                        .get(&peer_id)
+                        .is_none_or(|p| p.status == PeerStatus::Offline);
+                if is_approved_offline {
+                    let expected = self
+                        .core
+                        .manifest
+                        .as_ref()
+                        .and_then(|m| m.member_public_key(peer_id));
+                    if let Some(cmd) = &self.net_cmd {
+                        let _ = cmd.try_send(NetCommand::ConnectPeer {
+                            addr,
+                            expected_key: expected,
+                            tcp_fallback: Some(SocketAddr::new(addr.ip(), tcp_port)),
+                        });
+                    }
+                }
+            }
+            NetEvent::Error(msg) => {
+                self.push_toast(msg, true);
+            }
+        }
+    }
+
+    fn handle_control_message(
+        &mut self,
+        from: PeerId,
+        from_pubkey: [u8; 32],
+        message: ControlMessage,
+    ) {
+        // Unapproved peers may ONLY send MemberInvite or receive MemberApproved.
+        let is_approved = self
+            .core
+            .manifest
+            .as_ref()
+            .is_some_and(|m| m.is_member_approved(from));
+
+        match message {
+            ControlMessage::MemberInvite {
+                group_id,
+                applicant_peer_id,
+                applicant_public_key,
+                nickname,
+            } => {
+                if applicant_peer_id != from || applicant_public_key != from_pubkey {
+                    return;
+                }
+                if self.core.group_id() != Some(group_id) || !self.core.is_owner() {
+                    return;
+                }
+                if self
+                    .core
+                    .record_applicant(from, from_pubkey, nickname.clone(), self.now_ms())
+                    .is_ok()
+                {
+                    self.push_toast(
+                        format!(
+                            "Novo pedido de entrada de '{}' ({}). Confira o fingerprint para aprovar.",
+                            nickname,
+                            from.fingerprint()
+                        ),
+                        false,
+                    );
+                }
+                return;
+            }
+            ControlMessage::MemberApproved { manifest } => {
+                if let Some(invite) = &self.pending_invite_sent
+                    && manifest.body.group_id == invite.group_id
+                    && manifest.body.owner_public_key == invite.owner_public_key
+                {
+                    match self.core.apply_manifest(manifest.clone()) {
+                        Ok(_) => {
+                            let _ = self.store.save_group(&manifest);
+                            self.pending_invite_sent = None;
+                            self.sync_network_trust();
+                            self.push_toast(
+                                format!(
+                                    "Aprovado no grupo '{}'! Salas sincronizadas.",
+                                    manifest.body.group_name
+                                ),
+                                false,
+                            );
+                            // Re-initiate normal Hello now that we hold the signed manifest.
+                            let quic_port = self
+                                .net
+                                .as_ref()
+                                .map(|n| n.quic_addr.port())
+                                .unwrap_or(self.settings.quic_port);
+                            self.send_control(
+                                from,
+                                ControlMessage::Hello {
+                                    protocol_major: PROTOCOL_MAJOR,
+                                    protocol_minor: PROTOCOL_MINOR,
+                                    group_id: manifest.body.group_id,
+                                    peer_id: self.core.local_peer_id,
+                                    session_id: self.core.local_session_id,
+                                    nickname: self.core.local_nickname.clone(),
+                                    quic_port,
+                                    tcp_port: self.settings.tcp_fallback_port,
+                                    manifest_revision: manifest.body.revision,
+                                    supports_datagrams: true,
+                                },
+                            );
+                        }
+                        Err(e) => self.push_toast(format!("Manifesto rejeitado: {e}"), true),
+                    }
+                }
+                return;
+            }
+            _ => {}
+        }
+
+        if !is_approved {
+            tracing::warn!(peer = %from, "mensagem de controle descartada de par não aprovado");
+            return;
+        }
+
+        let now_ms = self.now_ms();
+        match message {
+            ControlMessage::Hello {
+                protocol_major,
+                group_id,
+                peer_id,
+                session_id,
+                nickname,
+                quic_port,
+                tcp_port,
+                manifest_revision,
+                ..
+            } => {
+                if protocol_major != PROTOCOL_MAJOR {
+                    self.send_control(
+                        from,
+                        ControlMessage::Error {
+                            code: "VERSION".into(),
+                            message: format!("Versão incompatível (esperada {PROTOCOL_MAJOR}.x)"),
+                        },
+                    );
+                    return;
+                }
+                let Some(manifest) = self.core.manifest.clone() else {
+                    return;
+                };
+                if group_id != manifest.body.group_id || peer_id != from {
+                    return;
+                }
+                let ep = self
+                    .core
+                    .peers
+                    .get(&from)
+                    .and_then(|p| p.endpoint)
+                    .map(|a| SocketAddr::new(a.ip(), quic_port));
+                let _ = self
+                    .core
+                    .set_peer_online(from, nickname, ep, tcp_port, session_id, now_ms);
+                self.send_control(
+                    from,
+                    ControlMessage::HelloAck {
+                        protocol_major: PROTOCOL_MAJOR,
+                        protocol_minor: PROTOCOL_MINOR,
+                        accepted: true,
+                        reason: None,
+                        group_id: manifest.body.group_id,
+                        peer_id: self.core.local_peer_id,
+                        session_id: self.core.local_session_id,
+                        nickname: self.core.local_nickname.clone(),
+                        manifest_revision: manifest.body.revision,
+                        supports_datagrams: true,
+                    },
+                );
+                self.sync_state_with_peer(from, manifest_revision);
+            }
+            ControlMessage::HelloAck {
+                accepted,
+                reason,
+                session_id,
+                nickname,
+                manifest_revision,
+                ..
+            } => {
+                if !accepted {
+                    self.push_toast(
+                        format!(
+                            "Conexão recusada pelo par: {}",
+                            reason.unwrap_or_else(|| "não autorizado".into())
+                        ),
+                        true,
+                    );
+                    return;
+                }
+                let ep = self.core.peers.get(&from).and_then(|p| p.endpoint);
+                let tcp = self
+                    .core
+                    .peers
+                    .get(&from)
+                    .map(|p| p.tcp_port)
+                    .unwrap_or(self.settings.tcp_fallback_port);
+                let _ = self
+                    .core
+                    .set_peer_online(from, nickname, ep, tcp, session_id, now_ms);
+                self.sync_state_with_peer(from, manifest_revision);
+            }
+            ControlMessage::Ping { nonce, sent_at_ms } => {
+                self.core.record_peer_heartbeat(from, None, now_ms);
+                self.send_control(
+                    from,
+                    ControlMessage::Pong {
+                        nonce,
+                        echo_sent_at_ms: sent_at_ms,
+                    },
+                );
+            }
+            ControlMessage::Pong { nonce, .. } => {
+                let rtt = self
+                    .pending_pings
+                    .remove(&nonce)
+                    .map(|(_, at)| at.elapsed().as_millis() as u32);
+                self.core.record_peer_heartbeat(from, rtt, now_ms);
+            }
+            ControlMessage::GroupManifest { manifest } => {
+                match self.core.apply_manifest(manifest.clone()) {
+                    Ok(res) if res.updated => {
+                        let _ = self.store.save_group(&manifest);
+                        self.sync_network_trust();
+                        for revoked in res.revoked_peers {
+                            if let Some(cmd) = &self.net_cmd {
+                                let _ = cmd.try_send(NetCommand::DisconnectPeer {
+                                    peer_id: revoked,
+                                    reason: "revogado".into(),
+                                });
+                            }
+                        }
+                        // Propagate newer manifest to other connected peers.
+                        self.broadcast_control(ControlMessage::GroupManifest { manifest });
+                    }
+                    _ => {}
+                }
+            }
+            ControlMessage::GroupManifestRequest { known_revision, .. } => {
+                if let Some(m) = &self.core.manifest
+                    && m.body.revision > known_revision
+                {
+                    self.send_control(
+                        from,
+                        ControlMessage::GroupManifest {
+                            manifest: m.clone(),
+                        },
+                    );
+                }
+            }
+            ControlMessage::PeerSnapshot { peers } => {
+                for ep in peers {
+                    if ep.peer_id == self.core.local_peer_id {
+                        continue;
+                    }
+                    if self
+                        .core
+                        .manifest
+                        .as_ref()
+                        .is_some_and(|m| m.is_member_approved(ep.peer_id))
+                    {
+                        self.remember_peer_endpoint(ep.peer_id, ep.quic_addr, ep.tcp_port);
+                    }
+                }
+            }
+            ControlMessage::PeerAnnounce { endpoint } => {
+                if endpoint.peer_id != self.core.local_peer_id
+                    && self
+                        .core
+                        .manifest
+                        .as_ref()
+                        .is_some_and(|m| m.is_member_approved(endpoint.peer_id))
+                {
+                    self.remember_peer_endpoint(
+                        endpoint.peer_id,
+                        endpoint.quic_addr,
+                        endpoint.tcp_port,
+                    );
+                }
+            }
+            ControlMessage::RoomCreated { room } => {
+                let _ = self.core.register_remote_temp_room(room, now_ms);
+            }
+            ControlMessage::RoomSnapshot { temp_rooms } => {
+                for r in temp_rooms {
+                    let _ = self.core.register_remote_temp_room(r, now_ms);
+                }
+            }
+            ControlMessage::RoomJoin { room_id, .. } => {
+                let _ = self.core.set_peer_room(from, Some(room_id), now_ms);
+                let participants = self
+                    .core
+                    .participants_in_room(room_id)
+                    .into_iter()
+                    .map(|(peer_id, nickname, publishing)| RoomParticipantInfo {
+                        peer_id,
+                        nickname,
+                        session_id: self.core.local_session_id,
+                        publishing,
+                    })
+                    .collect();
+                self.send_control(
+                    from,
+                    ControlMessage::RoomJoinAck {
+                        room_id,
+                        accepted: true,
+                        reason: None,
+                        participants,
+                    },
+                );
+            }
+            ControlMessage::RoomLeave { .. } => {
+                let _ = self.core.set_peer_room(from, None, now_ms);
+                self.sync_publisher_subscribers();
+            }
+            ControlMessage::RoomClosed { room_id, reason } => {
+                self.core.close_temp_room(room_id, &reason);
+                self.sync_publisher_subscribers();
+            }
+            ControlMessage::PresenceUpdate {
+                peer_id,
+                nickname,
+                active_room,
+            } => {
+                if peer_id == from {
+                    if let Some(p) = self.core.peers.get_mut(&from) {
+                        p.nickname = nickname;
+                        p.last_heartbeat_ms = now_ms;
+                    }
+                    let _ = self.core.set_peer_room(from, active_room, now_ms);
+                    self.sync_publisher_subscribers();
+                }
+            }
+            ControlMessage::StreamAnnounce { info } => {
+                if info.publisher_id == from {
+                    self.core.set_peer_stream(from, Some(info));
+                }
+            }
+            ControlMessage::StreamEnded { .. } => {
+                self.core.set_peer_stream(from, None);
+            }
+            ControlMessage::SubscribeStream { stream_id, room_id } => {
+                match self
+                    .core
+                    .authorize_viewer_subscribe(from, stream_id, room_id)
+                {
+                    Ok(()) => {
+                        self.sync_publisher_subscribers();
+                        if let Some(pub_h) = &self.publisher {
+                            pub_h.force_idr.store(true, Ordering::Release);
+                        }
+                        self.send_control(
+                            from,
+                            ControlMessage::SubscribeAck {
+                                stream_id,
+                                accepted: true,
+                                reason: None,
+                            },
+                        );
+                    }
+                    Err(e) => {
+                        self.send_control(
+                            from,
+                            ControlMessage::SubscribeAck {
+                                stream_id,
+                                accepted: false,
+                                reason: Some(e.to_string()),
+                            },
+                        );
+                    }
+                }
+            }
+            ControlMessage::SubscribeAck {
+                stream_id,
+                accepted,
+                reason,
+            } => {
+                if self.core.currently_viewing_stream() == Some(stream_id) {
+                    if accepted {
+                        self.core.view_phase = ViewPhase::Buffering(stream_id);
+                    } else {
+                        self.core.view_phase = ViewPhase::Failed(
+                            reason.unwrap_or_else(|| "Assinatura recusada".into()),
+                        );
+                    }
+                }
+            }
+            ControlMessage::Unsubscribe { .. } => {
+                self.core.remove_viewer_subscriber(from);
+                self.sync_publisher_subscribers();
+            }
+            ControlMessage::KeyframeRequest { stream_id, .. } => {
+                let is_active_stream = self
+                    .core
+                    .active_local_stream()
+                    .is_some_and(|s| s.stream_id == stream_id);
+                if is_active_stream && self.core.local_subscribers.contains(&from) {
+                    let allow = self.last_keyframe_req_received.get(&from).is_none_or(|t| {
+                        t.elapsed() >= Duration::from_millis(MIN_KEYFRAME_INTERVAL_MS)
+                    });
+                    if allow {
+                        self.last_keyframe_req_received.insert(from, Instant::now());
+                        if let Some(pub_h) = &self.publisher {
+                            pub_h.force_idr.store(true, Ordering::Release);
+                        }
+                    }
+                }
+            }
+            ControlMessage::Error { code, message } => {
+                self.push_toast(format!("Erro do par [{code}]: {message}"), true);
+            }
+            ControlMessage::RoomJoinAck { .. }
+            | ControlMessage::RoomParticipantSnapshot { .. }
+            | ControlMessage::StreamConfig { .. }
+            | ControlMessage::ReceiverReport { .. }
+            | ControlMessage::MemberInvite { .. }
+            | ControlMessage::MemberApproved { .. } => {}
+        }
+    }
+
+    fn sync_state_with_peer(&self, peer_id: PeerId, remote_manifest_rev: u64) {
+        if let Some(manifest) = &self.core.manifest {
+            if manifest.body.revision > remote_manifest_rev {
+                self.send_control(
+                    peer_id,
+                    ControlMessage::GroupManifest {
+                        manifest: manifest.clone(),
+                    },
+                );
+            } else if manifest.body.revision < remote_manifest_rev {
+                self.send_control(
+                    peer_id,
+                    ControlMessage::GroupManifestRequest {
+                        group_id: manifest.body.group_id,
+                        known_revision: manifest.body.revision,
+                    },
+                );
+            }
+        }
+        // Gossip known approved endpoints.
+        let gossip: Vec<PeerEndpointInfo> = self
+            .core
+            .peers
+            .values()
+            .filter_map(|p| {
+                p.endpoint.map(|quic_addr| PeerEndpointInfo {
+                    peer_id: p.peer_id,
+                    nickname: p.nickname.clone(),
+                    quic_addr,
+                    tcp_port: p.tcp_port,
+                    last_seen_unix: Self::now_unix(),
+                })
+            })
+            .collect();
+        if !gossip.is_empty() {
+            self.send_control(peer_id, ControlMessage::PeerSnapshot { peers: gossip });
+        }
+        // Share active temp rooms + own presence + own active stream.
+        let temp_rooms: Vec<_> = self
+            .core
+            .temp_rooms
+            .values()
+            .map(|t| t.definition.clone())
+            .collect();
+        if !temp_rooms.is_empty() {
+            self.send_control(peer_id, ControlMessage::RoomSnapshot { temp_rooms });
+        }
+        self.send_control(
+            peer_id,
+            ControlMessage::PresenceUpdate {
+                peer_id: self.core.local_peer_id,
+                nickname: self.core.local_nickname.clone(),
+                active_room: self.core.active_room,
+            },
+        );
+        if let Some(stream) = self.core.active_local_stream() {
+            self.send_control(
+                peer_id,
+                ControlMessage::StreamAnnounce {
+                    info: stream.clone(),
+                },
+            );
+        }
+    }
+
+    fn remember_peer_endpoint(&mut self, peer_id: PeerId, quic_addr: SocketAddr, tcp_port: u16) {
+        if let Some(p) = self.core.peers.get_mut(&peer_id) {
+            p.endpoint = Some(quic_addr);
+            p.tcp_port = tcp_port;
+            let nick = p.nickname.clone();
+            self.stored_peers.peers.insert(
+                peer_id,
+                StoredPeerEntry {
+                    nickname: nick,
+                    quic_addr: Some(quic_addr),
+                    tcp_port,
+                    last_seen_unix: Self::now_unix(),
+                },
+            );
+            let _ = self.store.save_peers(&self.stored_peers);
+        }
+    }
+
+    pub fn shutdown(&mut self) {
+        self.core.phase = AppPhase::Closing;
+        self.stop_local_share();
+        self.stop_viewing();
+        if let Some(room_id) = self.core.active_room {
+            self.broadcast_control(ControlMessage::RoomLeave { room_id });
+        }
+        self.shutdown_network();
+        self.decoder.stop();
+        let _ = self.store.save_settings(&self.settings);
+        let _ = self.store.save_peers(&self.stored_peers);
+        // IMPORTANT: NEVER close or kill Radmin VPN on exit.
+    }
+
+    pub fn available_streams_in_active_room(&self) -> Vec<(String, StreamInfo, bool)> {
+        let Some(room_id) = self.core.active_room else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        if let Some(local) = self.core.active_local_stream()
+            && local.room_id == room_id
+        {
+            out.push((
+                format!("{} (você)", self.core.local_nickname),
+                local.clone(),
+                true,
+            ));
+        }
+        for peer in self.core.peers.values() {
+            if peer.status != PeerStatus::Offline
+                && peer.active_room == Some(room_id)
+                && let Some(s) = &peer.publishing
+            {
+                out.push((peer.nickname.clone(), s.clone(), false));
+            }
+        }
+        out
+    }
+
+    pub fn room_participant_count(&self, room_id: RoomId) -> usize {
+        let mut set = BTreeSet::new();
+        if self.core.active_room == Some(room_id) {
+            set.insert(self.core.local_peer_id);
+        }
+        for p in self.core.peers.values() {
+            if p.status != PeerStatus::Offline && p.active_room == Some(room_id) {
+                set.insert(p.peer_id);
+            }
+        }
+        set.len()
+    }
+}

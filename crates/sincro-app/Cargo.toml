@@ -1,0 +1,27 @@
+[package]
+name = "sincro-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "sincro"
+path = "src/main.rs"
+
+[[bin]]
+name = "sincro-probe"
+path = "src/bin/sincro-probe.rs"
+
+[dependencies]
+bytes.workspace = true
+ed25519-dalek.workspace = true
+eframe.workspace = true
+egui.workspace = true
+rand.workspace = true
+sincro-core.workspace = true
+sincro-net.workspace = true
+sincro-protocol.workspace = true
+sincro-win.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true

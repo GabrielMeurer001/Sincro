@@ -1,0 +1,320 @@
+use ed25519_dalek::SigningKey;
+use rand::rngs::OsRng;
+use serde::{Deserialize, Serialize};
+use sincro_protocol::{
+    DEFAULT_DISCOVERY_PORT, DEFAULT_QUIC_PORT, DEFAULT_TCP_FALLBACK_PORT, PeerId,
+    SignedGroupManifest, VideoPreset,
+};
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::Write;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use thiserror::Error;
+
+pub const SETTINGS_SCHEMA_VERSION: u16 = 1;
+
+#[derive(Debug, Error)]
+pub enum StorageError {
+    #[error("erro de E/S em {path}: {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("arquivo corrompido em {path} (preservado sem sobrescrever): {reason}")]
+    Corrupted { path: PathBuf, reason: String },
+    #[error("erro de proteção criptográfica local: {0}")]
+    SecretProtection(String),
+}
+
+pub trait SecretProtector {
+    fn protect(&self, plaintext: &[u8]) -> Result<Vec<u8>, String>;
+    fn unprotect(&self, ciphertext: &[u8]) -> Result<Vec<u8>, String>;
+}
+
+/// Fallback/test protector that stores bytes tagged for non-Windows/unit tests.
+pub struct PlainTestProtector;
+
+impl SecretProtector for PlainTestProtector {
+    fn protect(&self, plaintext: &[u8]) -> Result<Vec<u8>, String> {
+        let mut out = b"TEST".to_vec();
+        out.extend_from_slice(plaintext);
+        Ok(out)
+    }
+
+    fn unprotect(&self, ciphertext: &[u8]) -> Result<Vec<u8>, String> {
+        ciphertext
+            .strip_prefix(b"TEST")
+            .map(|s| s.to_vec())
+            .ok_or_else(|| "cabeçalho de teste inválido".to_string())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppSettings {
+    pub schema_version: u16,
+    pub nickname: String,
+    pub language: String,
+    pub default_preset: VideoPreset,
+    pub selected_adapter_name: Option<String>,
+    pub selected_adapter_ip: Option<String>,
+    pub launch_radmin_on_start: bool,
+    pub radmin_custom_path: Option<String>,
+    pub discovery_port: u16,
+    pub quic_port: u16,
+    pub tcp_fallback_port: u16,
+    pub enable_udp_discovery: bool,
+    pub capture_cursor: bool,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            schema_version: SETTINGS_SCHEMA_VERSION,
+            nickname: "Amigo".into(),
+            language: "pt-BR".into(),
+            default_preset: VideoPreset::Padrao,
+            selected_adapter_name: None,
+            selected_adapter_ip: None,
+            launch_radmin_on_start: false,
+            radmin_custom_path: None,
+            discovery_port: DEFAULT_DISCOVERY_PORT,
+            quic_port: DEFAULT_QUIC_PORT,
+            tcp_fallback_port: DEFAULT_TCP_FALLBACK_PORT,
+            enable_udp_discovery: true,
+            capture_cursor: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct StoredPeerEntry {
+    pub nickname: String,
+    pub quic_addr: Option<SocketAddr>,
+    pub tcp_port: u16,
+    pub last_seen_unix: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct StoredPeers {
+    pub schema_version: u16,
+    pub peers: BTreeMap<PeerId, StoredPeerEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct IdentityDiskRecord {
+    version: u16,
+    public_key: [u8; 32],
+    protected_secret_key: Vec<u8>,
+}
+
+pub struct DataStore {
+    root: PathBuf,
+}
+
+impl DataStore {
+    pub fn new(root: PathBuf) -> Result<Self, StorageError> {
+        fs::create_dir_all(&root).map_err(|source| StorageError::Io {
+            path: root.clone(),
+            source,
+        })?;
+        Ok(Self { root })
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn logs_dir(&self) -> PathBuf {
+        self.root.join("logs")
+    }
+
+    pub fn settings_path(&self) -> PathBuf {
+        self.root.join("settings.json")
+    }
+
+    pub fn identity_path(&self) -> PathBuf {
+        self.root.join("identity.bin")
+    }
+
+    pub fn group_path(&self) -> PathBuf {
+        self.root.join("group.json")
+    }
+
+    pub fn peers_path(&self) -> PathBuf {
+        self.root.join("peers.json")
+    }
+
+    pub fn load_settings(&self) -> Result<Option<AppSettings>, StorageError> {
+        load_json_checked(&self.settings_path())
+    }
+
+    pub fn save_settings(&self, settings: &AppSettings) -> Result<(), StorageError> {
+        save_json_atomic(&self.settings_path(), settings)
+    }
+
+    pub fn load_group(&self) -> Result<Option<SignedGroupManifest>, StorageError> {
+        let maybe: Option<SignedGroupManifest> = load_json_checked(&self.group_path())?;
+        if let Some(ref m) = maybe {
+            m.verify().map_err(|e| StorageError::Corrupted {
+                path: self.group_path(),
+                reason: format!("assinatura do manifesto inválida: {e}"),
+            })?;
+        }
+        Ok(maybe)
+    }
+
+    pub fn save_group(&self, manifest: &SignedGroupManifest) -> Result<(), StorageError> {
+        save_json_atomic(&self.group_path(), manifest)
+    }
+
+    pub fn load_peers(&self) -> Result<StoredPeers, StorageError> {
+        Ok(
+            load_json_checked(&self.peers_path())?.unwrap_or_else(|| StoredPeers {
+                schema_version: 1,
+                peers: BTreeMap::new(),
+            }),
+        )
+    }
+
+    pub fn save_peers(&self, peers: &StoredPeers) -> Result<(), StorageError> {
+        save_json_atomic(&self.peers_path(), peers)
+    }
+
+    pub fn load_or_create_identity(
+        &self,
+        protector: &dyn SecretProtector,
+    ) -> Result<SigningKey, StorageError> {
+        let path = self.identity_path();
+        if path.exists() {
+            let bytes = fs::read(&path).map_err(|source| StorageError::Io {
+                path: path.clone(),
+                source,
+            })?;
+            let rec: IdentityDiskRecord =
+                serde_json::from_slice(&bytes).map_err(|e| StorageError::Corrupted {
+                    path: path.clone(),
+                    reason: e.to_string(),
+                })?;
+            let raw_secret = protector
+                .unprotect(&rec.protected_secret_key)
+                .map_err(StorageError::SecretProtection)?;
+            let arr: [u8; 32] = raw_secret.try_into().map_err(|_| StorageError::Corrupted {
+                path: path.clone(),
+                reason: "chave privada com tamanho inválido".into(),
+            })?;
+            let key = SigningKey::from_bytes(&arr);
+            if key.verifying_key().to_bytes() != rec.public_key {
+                return Err(StorageError::Corrupted {
+                    path,
+                    reason: "chave pública não corresponde à chave privada".into(),
+                });
+            }
+            return Ok(key);
+        }
+
+        let key = SigningKey::generate(&mut OsRng);
+        let protected = protector
+            .protect(&key.to_bytes())
+            .map_err(StorageError::SecretProtection)?;
+        let rec = IdentityDiskRecord {
+            version: 1,
+            public_key: key.verifying_key().to_bytes(),
+            protected_secret_key: protected,
+        };
+        let bytes = serde_json::to_vec_pretty(&rec).map_err(|e| StorageError::Corrupted {
+            path: path.clone(),
+            reason: e.to_string(),
+        })?;
+        write_atomic_with_backup(&path, &bytes)?;
+        Ok(key)
+    }
+}
+
+fn load_json_checked<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Option<T>, StorageError> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let bytes = fs::read(path).map_err(|source| StorageError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|e| StorageError::Corrupted {
+            path: path.to_path_buf(),
+            reason: e.to_string(),
+        })
+}
+
+fn save_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), StorageError> {
+    let bytes = serde_json::to_vec_pretty(value).map_err(|e| StorageError::Corrupted {
+        path: path.to_path_buf(),
+        reason: e.to_string(),
+    })?;
+    write_atomic_with_backup(path, &bytes)
+}
+
+/// Atomic file replacement with `.bak` preservation.
+pub fn write_atomic_with_backup(path: &Path, data: &[u8]) -> Result<(), StorageError> {
+    let tmp = path.with_extension("tmp");
+    let bak = path.with_extension("bak");
+
+    {
+        let mut f = File::create(&tmp).map_err(|source| StorageError::Io {
+            path: tmp.clone(),
+            source,
+        })?;
+        f.write_all(data).map_err(|source| StorageError::Io {
+            path: tmp.clone(),
+            source,
+        })?;
+        f.sync_all().map_err(|source| StorageError::Io {
+            path: tmp.clone(),
+            source,
+        })?;
+    }
+
+    if path.exists() {
+        let _ = fs::copy(path, &bak);
+        let _ = fs::remove_file(path);
+    }
+    fs::rename(&tmp, path).map_err(|source| StorageError::Io {
+        path: path.to_path_buf(),
+        source,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn atomic_storage_and_corruption_detection() {
+        let dir = std::env::temp_dir().join(format!("sincro-test-{}", uuid::Uuid::new_v4()));
+        let store = DataStore::new(dir.clone()).unwrap();
+
+        let key1 = store.load_or_create_identity(&PlainTestProtector).unwrap();
+        let key2 = store.load_or_create_identity(&PlainTestProtector).unwrap();
+        assert_eq!(
+            key1.verifying_key().to_bytes(),
+            key2.verifying_key().to_bytes()
+        );
+
+        let settings = AppSettings {
+            nickname: "Gabriel".into(),
+            ..AppSettings::default()
+        };
+        store.save_settings(&settings).unwrap();
+        assert_eq!(store.load_settings().unwrap().unwrap().nickname, "Gabriel");
+
+        // Corrupt settings.json and ensure it reports Corrupted without silently overwriting.
+        fs::write(store.settings_path(), b"{broken json").unwrap();
+        assert!(matches!(
+            store.load_settings(),
+            Err(StorageError::Corrupted { .. })
+        ));
+        let _ = fs::remove_dir_all(dir);
+    }
+}
