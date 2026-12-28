@@ -3345,7 +3345,7 @@ checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
 
 [[package]]
 name = "sincro-app"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "bytes",
  "ed25519-dalek",
@@ -3368,7 +3368,7 @@ dependencies = [
 
 [[package]]
 name = "sincro-core"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "base64",
  "ed25519-dalek",
@@ -3385,7 +3385,7 @@ dependencies = [
 
 [[package]]
 name = "sincro-net"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "bytes",
  "ed25519-dalek",
@@ -3404,7 +3404,7 @@ dependencies = [
 
 [[package]]
 name = "sincro-protocol"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "base64",
  "blake3",
@@ -3419,7 +3419,7 @@ dependencies = [
 
 [[package]]
 name = "sincro-win"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "bytes",
  "fast_image_resize",

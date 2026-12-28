@@ -849,7 +849,7 @@ pub fn apply(ctx: &egui::Context) {
     ctx.set_style(style);
 }
 
-pub fn window_buttons(ui: &mut Ui) {
+pub fn window_buttons(ui: &mut Ui, cursor: Option<[f32; 2]>) {
     use egui::ViewportCommand::{Close, Maximized, Minimized};
     use sincro_win::window::{BUTTON, INSET};
     let maximized = ui.input(|i| i.viewport().maximized.unwrap_or(false));
@@ -871,15 +871,19 @@ pub fn window_buttons(ui: &mut Ui) {
         let response = ui.interact(rect, ui.id().with(name), Sense::click());
         describe(&response, WidgetType::Button, true, name);
         focus_ring(ui, &response, rect, 8);
-        let hover = ui.ctx().animate_bool(response.id, response.hovered());
+        let hover = cursor.is_some_and(|[x, y]| {
+            x >= rect.left() && x < rect.right() && y >= rect.top() && y < rect.bottom()
+        });
         let fill = if i == 0 {
             Color32::from_rgb(198, 47, 67)
         } else {
-            SURFACE
+            SURFACE_HOVER
         };
         let painter = ui.painter();
-        painter.rect_filled(rect, 8, fill.gamma_multiply(hover));
-        let stroke = Stroke::new(1.4_f32, if response.hovered() { TEXT } else { MUTED });
+        if hover {
+            painter.rect_filled(rect.shrink2(vec2(2., 0.)), 9, fill);
+        }
+        let stroke = Stroke::new(1.5_f32, if hover { TEXT } else { MUTED });
         match i {
             0 => {
                 for y in [-5., 5.] {
@@ -926,6 +930,26 @@ pub fn window_buttons(ui: &mut Ui) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_cursor_highlights_restore_without_egui_pointer_events() {
+        let ctx = egui::Context::default();
+        let mut input = egui::RawInput::default();
+        input
+            .viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .maximized = Some(true);
+        let output = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let row = ui.max_rect();
+                window_buttons(ui, Some([row.right() - 78., row.center().y]));
+            });
+        });
+        assert!(output.shapes.iter().any(|s| matches!(
+            &s.shape, egui::Shape::Rect(r) if r.fill == SURFACE_HOVER
+        )));
+    }
 
     #[test]
     fn letters_and_drawings_load_and_icons_fit_the_sheet() {

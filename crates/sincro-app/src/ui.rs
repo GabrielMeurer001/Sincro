@@ -802,7 +802,7 @@ impl SincroApp {
             });
     }
 
-    fn header(&mut self, ctx: &egui::Context) {
+    fn header(&mut self, ctx: &egui::Context, cursor: Option<[f32; 2]>) {
         use sincro_win::window::HEADER;
         egui::TopBottomPanel::top("janela")
             .exact_height(HEADER)
@@ -816,7 +816,7 @@ impl SincroApp {
                     egui::Rect::from_center_size(at(39.), Vec2::splat(40.)),
                     egui::Image::new((self.logo.id(), Vec2::splat(40.))),
                 );
-                style::window_buttons(ui);
+                style::window_buttons(ui, cursor);
                 let vpn = egui::Rect::from_center_size(at(row.right() - 218.), vec2(136., 36.));
                 ui.allocate_new_ui(
                     egui::UiBuilder::new()
@@ -1849,7 +1849,7 @@ impl eframe::App for SincroApp {
             self.toggle_fullscreen(ctx);
         }
 
-        sincro_win::window::frame(
+        let cursor = sincro_win::window::frame(
             frame,
             if self.fullscreen
                 || ctx.memory(|m| m.top_modal_layer().is_some() || m.any_popup_open())
@@ -1860,7 +1860,7 @@ impl eframe::App for SincroApp {
             },
         );
         if !self.fullscreen {
-            self.header(ctx);
+            self.header(ctx, cursor);
             self.render_rail(ctx);
         }
 

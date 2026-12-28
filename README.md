@@ -12,6 +12,10 @@
 
 ![Sala Jogos com a lista de amigos, a sala ativa em verde e o botão Compartilhar tela no canto inferior direito](media/sala.png)
 
+## Correção da 0.3.2
+
+Os botões de minimizar, maximizar, restaurar e fechar agora ficam destacados assim que o cursor passa sobre eles, tanto na janela normal quanto na maximizada.
+
 ## Novidades da 0.3.1
 
 ![Cabeçalho com a sala Jogos, o indicador Transmitindo em 1080p a 60 FPS e os controles da janela](media/cabecalho.png)
