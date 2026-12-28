@@ -30,6 +30,7 @@ pub struct CapturedFrame {
 #[derive(Default)]
 pub struct LatestFrameSlot {
     frame: Mutex<Option<CapturedFrame>>,
+    ready: std::sync::Condvar,
     closed: AtomicBool,
     close_reason: Mutex<Option<String>>,
 }
@@ -42,7 +43,17 @@ impl LatestFrameSlot {
     pub fn put(&self, frame: CapturedFrame) {
         if let Ok(mut guard) = self.frame.lock() {
             *guard = Some(frame);
+            self.ready.notify_one();
         }
+    }
+
+    pub fn wait_frame(&self, timeout: Duration) -> Option<CapturedFrame> {
+        let guard = self.frame.lock().ok()?;
+        let (mut guard, _) = self
+            .ready
+            .wait_timeout_while(guard, timeout, |frame| frame.is_none() && !self.is_closed())
+            .ok()?;
+        guard.take()
     }
 
     pub fn take(&self) -> Option<CapturedFrame> {

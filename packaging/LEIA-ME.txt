@@ -1,0 +1,22 @@
+﻿SINCRO
+Windows 11 x64
+
+1. Extraia o ZIP. Guarde sincro.exe em uma pasta onde sua conta possa gravar.
+   Abra o programa com dois cliques. Ele já vem compilado.
+2. Instale o Radmin VPN em cada PC e conecte os amigos à mesma rede.
+   https://www.radmin-vpn.com/
+3. Uma pessoa cria o grupo e copia o código em Convite e membros.
+   As demais usam Entrar com convite. O dono aprova cada novo membro.
+4. Entrem na mesma sala. Uma pessoa escolhe Compartilhar tela e confirma a fonte.
+   Os outros clicam para assistir.
+5. Para mudar de grupo, clique em Início e escolha um dos grupos salvos.
+   As redes do Radmin são gerenciadas pelo próprio Radmin.
+
+Se a VPN não aparecer, confira o adaptador em Configurações.
+Se um amigo já aprovado não aparecer, use Conectar por IP VPN com o IP dele no Radmin.
+No Windows 11 N, instale o Media Feature Pack nos recursos opcionais e reinicie.
+
+O Sincro procura atualizações no GitHub ao abrir. Os dados ficam em
+%LOCALAPPDATA%\Sincro. Não copie a identidade ou as configurações para seus amigos.
+
+https://github.com/GabrielMeurer001/Sincro

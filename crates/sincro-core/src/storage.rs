@@ -165,6 +165,59 @@ impl DataStore {
         Ok(maybe)
     }
 
+    fn saved_path(&self, id: uuid::Uuid) -> PathBuf {
+        self.root.join(format!("group-{id}.json"))
+    }
+
+    // group.json is the active group, including installations from 0.1.0.
+    pub fn park_group(&self, manifest: &SignedGroupManifest) -> Result<(), StorageError> {
+        let path = self.saved_path(manifest.body.group_id);
+        self.save_group(manifest)?;
+        fs::rename(self.group_path(), &path).map_err(|source| StorageError::Io { path, source })
+    }
+
+    pub fn saved_groups(&self, local: PeerId) -> Result<Vec<SignedGroupManifest>, StorageError> {
+        let io = |source| StorageError::Io {
+            path: self.root.clone(),
+            source,
+        };
+        let mut groups = Vec::new();
+        for entry in fs::read_dir(&self.root).map_err(io)? {
+            let path = entry.map_err(io)?.path();
+            if path.extension().is_none_or(|e| e != "json")
+                || !path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|s| s.starts_with("group-"))
+            {
+                continue;
+            }
+            if let Ok(Some(m)) = load_json_checked::<SignedGroupManifest>(&path)
+                && path == self.saved_path(m.body.group_id)
+                && m.verify().is_ok()
+                && m.is_member_approved(local)
+            {
+                groups.push(m);
+            }
+        }
+        groups.sort_by(|a, b| a.body.group_name.cmp(&b.body.group_name));
+        Ok(groups)
+    }
+
+    pub fn activate_saved(&self, id: uuid::Uuid) -> Result<(), StorageError> {
+        let path = self.group_path();
+        if path.try_exists().map_err(|source| StorageError::Io {
+            path: path.clone(),
+            source,
+        })? {
+            return Err(StorageError::Corrupted {
+                path,
+                reason: "Já existe um grupo ativo no disco".into(),
+            });
+        }
+        fs::rename(self.saved_path(id), &path).map_err(|source| StorageError::Io { path, source })
+    }
+
     pub fn save_group(&self, manifest: &SignedGroupManifest) -> Result<(), StorageError> {
         save_json_atomic(&self.group_path(), manifest)
     }
@@ -289,6 +342,36 @@ pub fn write_atomic_with_backup(path: &Path, data: &[u8]) -> Result<(), StorageE
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn switch_groups_keeps_legacy_manifest_and_only_one_active() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let store = DataStore::new(dir.clone()).unwrap();
+        let key = store.load_or_create_identity(&PlainTestProtector).unwrap();
+        let mut core = crate::CoreState::new(key.verifying_key().to_bytes(), "Teste".into());
+        let first = core.create_new_group("A", &key, 1).unwrap();
+        store.save_group(&first).unwrap();
+        store
+            .park_group(&store.load_group().unwrap().unwrap())
+            .unwrap();
+        let second = core.create_new_group("B", &key, 2).unwrap();
+        store.park_group(&second).unwrap();
+        assert!(store.load_group().unwrap().is_none());
+        assert_eq!(store.saved_groups(core.local_peer_id).unwrap().len(), 2);
+        store.activate_saved(first.body.group_id).unwrap();
+        assert!(store.activate_saved(second.body.group_id).is_err());
+        assert_eq!(
+            store.load_group().unwrap().unwrap().body.group_id,
+            first.body.group_id
+        );
+        assert_eq!(
+            store.saved_groups(core.local_peer_id).unwrap()[0]
+                .body
+                .group_id,
+            second.body.group_id
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn atomic_storage_and_corruption_detection() {

@@ -302,7 +302,16 @@ fn run_render_probe() -> Result<(), String> {
         let mut rendered = 0u32;
         for _ in 0..fps {
             for frame in dec.decode_annex_b(&au.data)? {
-                let img = egui::ColorImage::from_rgba_unmultiplied(
+                let last = frame.rgba.last_chunk::<4>().ok_or("quadro vazio")?;
+                if (frame.width, frame.height) != (w, h)
+                    || last[..3].iter().any(|v| v.abs_diff(128) > 12)
+                {
+                    return Err(format!(
+                        "esperado {w}x{h}, recebido {}x{}, último pixel {:?}",
+                        frame.width, frame.height, last
+                    ));
+                }
+                let img = egui::ColorImage::from_rgba_premultiplied(
                     [frame.width as usize, frame.height as usize],
                     &frame.rgba,
                 );
@@ -311,7 +320,10 @@ fn run_render_probe() -> Result<(), String> {
             }
         }
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
-        let avg = ms / rendered.max(1) as f64;
+        if rendered == 0 {
+            return Err("nenhum quadro renderizado".into());
+        }
+        let avg = ms / rendered as f64;
         println!(
             "{label} ({w}x{h}): {rendered} frames decodificados + NV12->RGBA + ColorImage em {:.1} ms ({avg:.2} ms/frame; orçamento {fps}fps = {budget:.1} ms)",
             ms

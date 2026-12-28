@@ -165,6 +165,22 @@ impl SincroApp {
                             .size(27.)
                             .strong(),
                     );
+                    if self.ctrl.core.manifest.is_some()
+                        && ui
+                            .button("‹  Início")
+                            .on_hover_text("Encerra a transmissão e volta aos seus grupos")
+                            .clicked()
+                    {
+                        self.ctrl.home();
+                        self.video_view.clear();
+                        self.show_invite_modal = false;
+                        self.show_share_modal = false;
+                        self.show_create_temp_modal = false;
+                        self.show_create_fixed_modal = false;
+                        self.rename_room_target = None;
+                        self.onboarding_invite_text.clear();
+                        self.onboarding_nick = self.ctrl.settings.nickname.clone();
+                    }
                     let ready = matches!(
                         self.ctrl.vpn_state,
                         VpnState::PeerConnected | VpnState::AdapterReady
@@ -207,7 +223,9 @@ impl SincroApp {
     }
 
     fn render_onboarding(&mut self, ctx: &egui::Context) {
-        let compact = ctx.screen_rect().height() < 630. || ctx.screen_rect().width() < 900.;
+        let compact = (!self.ctrl.saved_groups.is_empty() && ctx.screen_rect().height() < 790.)
+            || ctx.screen_rect().height() < 630.
+            || ctx.screen_rect().width() < 900.;
         let margin = if compact { 20 } else { 44 };
         egui::CentralPanel::default()
             .frame(Frame::NONE.fill(BG_CANVAS).inner_margin(Margin::symmetric(margin,16)))
@@ -215,12 +233,26 @@ impl SincroApp {
                 ScrollArea::vertical().show(ui, |ui| {
                     let height=ui.available_height();
                     ui.add_space(if compact {0.} else {(height*0.06).min(52.)});
-                    let nick=self.ctrl.core.local_nickname.trim();
+                    let nickname=self.ctrl.core.local_nickname.clone();let nick=nickname.trim();
                     ui.add(egui::Label::new(RichText::new(format!("Oi, {nick}.")).family(egui::FontFamily::Name("heading".into())).size(if compact {30.}else{43.}).strong()).truncate());
                     let info=if self.ctrl.active_adapter.is_some() {"Crie seu grupo ou entre com um convite dos seus amigos."} else {"Confira o Radmin VPN nas configurações para se conectar aos amigos."};
                     ui.label(RichText::new(info).size(if compact {15.}else{18.}).color(TEXT_MUTED));
                     if let Some(warn)=&self.ctrl.config_warning {ui.colored_label(STATUS_WARN,warn);}
                     ui.add_space(if compact {10.}else{32.});
+                    if !self.ctrl.saved_groups.is_empty(){
+                        ui.label(heading("Meus grupos",19.));
+                        ui.add_space(4.);
+                        let mut selected=None;
+                        ui.horizontal_wrapped(|ui|{
+                            for (idx,group) in self.ctrl.saved_groups.iter().enumerate(){
+                                let text=format!("{}    ›",group.body.group_name);
+                                if ui.add_sized([182.,46.],option_button(&text,false).truncate()).on_hover_text(format!("{} · {}",group.body.group_name,group.body.group_id)).clicked(){selected=Some(idx);}
+                            }
+                        });
+                        if let Some(idx)=selected{self.ctrl.open_saved(idx);}
+                        ui.add_space(18.);
+                    }
+                    if self.ctrl.pending_invite_sent.is_some() && ui.button("Cancelar solicitação").clicked(){self.ctrl.home();}
                     ui.spacing_mut().item_spacing.x=if compact {14.} else {24.};
                     ui.columns(2, |cols| {
                         let choices = [
@@ -708,10 +740,11 @@ impl SincroApp {
                                         .color(Color32::from_rgb(255, 110, 140)),
                                 );
                                 ui.label(format!(
-                                    "{} · {} espectadores · {:.0} FPS · {} kbps ({})",
+                                    "{} · {} espectadores · {:.0}/{} FPS · {} kbps ({})",
                                     local_stream.source_label,
                                     viewer_count,
                                     metrics.tx_fps,
+                                    local_stream.fps,
                                     metrics.tx_kbps,
                                     if metrics.encoder_hardware { "HW" } else { "SW" }
                                 ));

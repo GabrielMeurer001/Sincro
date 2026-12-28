@@ -561,6 +561,16 @@ mod imp {
             Ok(())
         }
 
+        /// Preview the exact input after scaling, before compression.
+        pub fn preview_bgra<'a>(&'a self, frame: &'a crate::CapturedFrame) -> (u32, u32, &'a [u8]) {
+            let (w, h) = self.preset.fit_even_dimensions(frame.width, frame.height);
+            if (w, h) == (frame.width, frame.height) {
+                (w, h, &frame.bgra)
+            } else {
+                (w, h, &self.scaled_bgra)
+            }
+        }
+
         pub fn encode_bgra(
             &mut self,
             bgra: &[u8],
@@ -806,6 +816,7 @@ mod imp {
         is_hardware: bool,
         width: u32,
         height: u32,
+        coded_height: u32,
         stride: u32,
         provides_samples: bool,
         output_size: u32,
@@ -860,6 +871,7 @@ mod imp {
                             is_hardware: is_hw,
                             width: 0,
                             height: 0,
+                            coded_height: 0,
                             stride: 0,
                             provides_samples,
                             output_size,
@@ -1043,6 +1055,29 @@ mod imp {
                 self.width = w;
                 self.height = h;
                 self.stride = stride.max(w);
+                self.coded_height = h;
+                // MFVideoArea has two fixed-point offsets followed by a SIZE. WGC uses a zero origin.
+                let mut area = [0u8; 16];
+                for key in [MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_GEOMETRIC_APERTURE] {
+                    let mut size = 0;
+                    if mt.GetBlob(&key, &mut area, Some(&mut size)).is_ok()
+                        && size == 16
+                        && area[..8] == [0; 8]
+                    {
+                        let visible_w = u32::from_le_bytes([area[8], area[9], area[10], area[11]]);
+                        let visible_h =
+                            u32::from_le_bytes([area[12], area[13], area[14], area[15]]);
+                        if (1..=w).contains(&visible_w)
+                            && (1..=h).contains(&visible_h)
+                            && visible_w % 2 == 0
+                            && visible_h % 2 == 0
+                        {
+                            self.width = visible_w;
+                            self.height = visible_h;
+                            break;
+                        }
+                    }
+                }
             }
             Ok(())
         }
@@ -1057,7 +1092,8 @@ mod imp {
             }
             let nv12 = copy_sample_bytes(sample)?;
             let stride = self.stride.max(w) as usize;
-            let y_plane_size = stride * (h as usize);
+            // UV starts after the padded luma plane, even for cropped output.
+            let y_plane_size = stride * (self.coded_height as usize);
             let uv_plane_size = stride * ((h as usize) / 2);
             if nv12.len() < y_plane_size + uv_plane_size {
                 return Ok(None);

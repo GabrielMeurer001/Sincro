@@ -20,12 +20,28 @@ impl VideoSlot {
         if width == 0 || height == 0 || rgba.len() < expected {
             return;
         }
-        let img = ColorImage::from_rgba_unmultiplied(
+        let img = ColorImage::from_rgba_premultiplied(
             [width as usize, height as usize],
             &rgba[..expected],
         );
         if let Ok(mut g) = self.latest.lock() {
             *g = Some(img);
+        }
+    }
+
+    pub fn put_bgra(&self, width: u32, height: u32, bgra: &[u8]) {
+        let size = [width as usize, height as usize];
+        if bgra.len() != size[0] * size[1] * 4 {
+            return;
+        }
+        let pixels = bgra
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&[b, g, r, _]| Color32::from_rgb(r, g, b))
+            .collect();
+        if let Ok(mut slot) = self.latest.lock() {
+            *slot = Some(ColorImage { size, pixels });
         }
     }
 

@@ -13,6 +13,7 @@ CLAUDE.md
 identity.bin
 settings.json
 group.json
+group-*.json
 peers.json
 **/*.rs.bk
 *.pdb

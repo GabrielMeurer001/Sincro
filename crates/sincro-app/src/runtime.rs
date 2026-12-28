@@ -204,7 +204,8 @@ impl Drop for DecoderWorker {
 }
 
 pub struct AppController {
-    rt: Runtime,
+    rt: Option<Runtime>,
+    pub saved_groups: Vec<sincro_protocol::SignedGroupManifest>,
     store: DataStore,
     signing_key: SigningKey,
     pub settings: AppSettings,
@@ -257,11 +258,6 @@ fn adjust_volume(pcm: &[u8], volume: u8) -> Vec<u8> {
 
 impl AppController {
     pub fn init() -> Result<Self, String> {
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .map_err(|e| format!("Falha ao iniciar runtime Tokio: {e}"))?;
-
         let data_dir = local_app_data_dir();
         let store = DataStore::new(data_dir).map_err(|e| e.to_string())?;
         let log_guard = sincro_core::init_logging(&store.logs_dir());
@@ -326,7 +322,8 @@ impl AppController {
         let metrics = Arc::new(Mutex::new(MediaMetrics::default()));
 
         let mut controller = Self {
-            rt,
+            rt: None,
+            saved_groups: Vec::new(),
             store,
             signing_key,
             settings,
@@ -373,7 +370,9 @@ impl AppController {
             let _ = controller.launch_radmin();
         }
 
-        if controller.active_adapter.is_some() {
+        if controller.core.manifest.is_none() {
+            controller.refresh_saved_groups();
+        } else if controller.active_adapter.is_some() {
             controller.restart_network();
         }
 
@@ -495,13 +494,18 @@ impl AppController {
             group_id: self.core.group_id(),
         };
         let key = self.signing_key.clone();
-        match self
-            .rt
-            .block_on(PeerNode::start(key, cfg, approved_keys, allow_applicants))
-        {
+        let rt = match Runtime::new() {
+            Ok(rt) => rt,
+            Err(e) => {
+                self.push_toast(format!("Erro ao iniciar rede: {e}"), true);
+                return;
+            }
+        };
+        match rt.block_on(PeerNode::start(key, cfg, approved_keys, allow_applicants)) {
             Ok(node) => {
                 tracing::info!("Rede QUIC ativa no adaptador VPN");
                 self.net_cmd = Some(node.command_sender());
+                self.rt = Some(rt);
                 self.net = Some(node);
                 self.connect_known_peers();
             }
@@ -523,6 +527,10 @@ impl AppController {
             let _ = cmd.try_send(NetCommand::Shutdown);
         }
         self.net = None;
+        // End listeners and outstanding connections before binding another group.
+        if let Some(rt) = self.rt.take() {
+            rt.shutdown_timeout(Duration::from_secs(1));
+        }
     }
 
     fn approved_public_keys(&self) -> Vec<[u8; 32]> {
@@ -552,6 +560,74 @@ impl AppController {
         }
     }
 
+    fn refresh_saved_groups(&mut self) {
+        self.saved_groups = match self.store.saved_groups(self.core.local_peer_id) {
+            Ok(groups) => groups,
+            Err(err) => {
+                self.push_toast(format!("Erro ao listar grupos: {err}"), true);
+                Vec::new()
+            }
+        };
+    }
+
+    pub fn home(&mut self) {
+        if let Some(group) = &self.core.manifest
+            && let Err(err) = self.store.park_group(group)
+        {
+            self.push_toast(format!("Não foi possível guardar o grupo: {err}"), true);
+            return;
+        }
+        self.leave_room();
+        self.shutdown_network();
+        self.pending_invite_sent = None;
+        self.core = CoreState::new(
+            self.signing_key.verifying_key().to_bytes(),
+            self.settings.nickname.clone(),
+        );
+        self.core.phase = AppPhase::SetupRequired;
+        self.pending_pings.clear();
+        self.reconnect_backoff.clear();
+        self.last_keyframe_req_received.clear();
+        self.viewer_publisher = None;
+        self.decoder = None;
+        self.video_slot.clear();
+        self.share_sources.clear();
+        self.toasts.clear();
+        if let Ok(mut metrics) = self.metrics.lock() {
+            *metrics = MediaMetrics::default();
+        }
+        self.refresh_saved_groups();
+    }
+
+    pub fn open_saved(&mut self, index: usize) {
+        let Some(group) = self.saved_groups.get(index) else {
+            return;
+        };
+        let mut core = CoreState::new(
+            self.signing_key.verifying_key().to_bytes(),
+            self.settings.nickname.clone(),
+        );
+        core.phase = AppPhase::SetupRequired;
+        if let Err(err) = core.apply_manifest(group.clone()) {
+            self.push_toast(err.to_string(), true);
+            return;
+        }
+        if let Err(err) = self.store.activate_saved(group.body.group_id) {
+            self.push_toast(format!("Não foi possível abrir o grupo: {err}"), true);
+            return;
+        }
+        for (id, peer) in &mut core.peers {
+            if let Some(entry) = self.stored_peers.peers.get(id) {
+                peer.endpoint = entry.quic_addr;
+                peer.tcp_port = entry.tcp_port;
+            }
+        }
+        self.pending_invite_sent = None;
+        self.core = core;
+        self.saved_groups.clear();
+        self.restart_network();
+    }
+
     pub fn create_group(&mut self, group_name: &str, nickname: &str) {
         self.settings.nickname = nickname.trim().to_string();
         self.core.local_nickname = self.settings.nickname.clone();
@@ -562,7 +638,9 @@ impl AppController {
             Ok(manifest) => {
                 let _ = self.store.save_settings(&self.settings);
                 let _ = self.store.save_group(&manifest);
-                self.sync_network_trust();
+                self.pending_invite_sent = None;
+                self.saved_groups.clear();
+                self.restart_network();
                 self.push_toast(
                     format!(
                         "Grupo '{}' criado com 3 salas fixas.",
@@ -611,6 +689,12 @@ impl AppController {
                 return;
             }
         };
+        if let Some(index) = self.saved_groups.iter().position(|m| {
+            m.body.group_id == token.group_id && m.body.owner_public_key == token.owner_public_key
+        }) {
+            self.open_saved(index);
+            return;
+        }
         if self.net.is_none() {
             self.restart_network();
         }
@@ -998,7 +1082,9 @@ impl AppController {
 
         let stop_flag = Arc::new(AtomicBool::new(false));
         let force_idr = Arc::new(AtomicBool::new(true));
-        let local_preview = Arc::new(AtomicBool::new(self.local_preview_enabled));
+        let local_preview = Arc::new(AtomicBool::new(
+            self.local_preview_enabled && self.core.currently_viewing_stream().is_none(),
+        ));
         let subscribers = Arc::new(Mutex::new(Vec::<PeerId>::new()));
 
         let stop_c = stop_flag.clone();
@@ -1036,7 +1122,7 @@ impl AppController {
                     m.encoder_hardware = encoder.is_hardware();
                 }
 
-                let mut preview_decoder: Option<H264Decoder> = None;
+                let mut next_frame = Instant::now();
                 let frame_interval = Duration::from_secs_f64(1.0 / f64::from(preset.target_fps()));
                 let started = Instant::now();
                 let mut seq = 1u64;
@@ -1049,14 +1135,10 @@ impl AppController {
                         tracing::info!("fonte de captura fechada pelo sistema");
                         break;
                     }
-                    let loop_start = Instant::now();
+
                     let current_subs: Vec<PeerId> =
                         subs_c.lock().map(|g| g.clone()).unwrap_or_default();
                     let want_preview = preview_c.load(Ordering::Acquire);
-
-                    if !want_preview {
-                        preview_decoder = None;
-                    }
 
                     // Pause encoding opportunistically when nobody is watching and local preview is off.
                     if current_subs.is_empty() && !want_preview {
@@ -1065,8 +1147,7 @@ impl AppController {
                         continue;
                     }
 
-                    let Some(frame) = slot.take() else {
-                        std::thread::sleep(Duration::from_millis(4));
+                    let Some(frame) = slot.wait_frame(Duration::from_millis(40)) else {
                         continue;
                     };
 
@@ -1096,19 +1177,11 @@ impl AppController {
                                     });
                                 }
 
-                                if want_preview {
-                                    if preview_decoder.is_none() {
-                                        preview_decoder = H264Decoder::new().ok();
-                                    }
-                                    if let Some(dec) = preview_decoder.as_mut()
-                                        && let Ok(decoded) = dec.decode_annex_b(shared.as_ref())
-                                    {
-                                        for df in decoded {
-                                            preview_slot.put_rgba(df.width, df.height, &df.rgba);
-                                        }
-                                    }
-                                }
                                 seq += 1;
+                            }
+                            if want_preview && preview_c.load(Ordering::Acquire) {
+                                let (w, h, bgra) = encoder.preview_bgra(&frame);
+                                preview_slot.put_bgra(w, h, bgra);
                             }
                         }
                         Err(e) => {
@@ -1127,9 +1200,13 @@ impl AppController {
                         fps_win = Instant::now();
                     }
 
-                    let spent = loop_start.elapsed();
-                    if spent < frame_interval {
-                        std::thread::sleep(frame_interval - spent);
+                    // Keep a fixed cadence without accumulating timer jitter or replaying missed frames.
+                    next_frame += frame_interval;
+                    let now = Instant::now();
+                    if next_frame > now {
+                        std::thread::sleep(next_frame - now);
+                    } else if now - next_frame >= frame_interval {
+                        next_frame = now;
                     }
                 }
                 capture.stop();
@@ -1212,12 +1289,6 @@ impl AppController {
 
     pub fn set_local_preview(&mut self, enabled: bool) {
         self.local_preview_enabled = enabled;
-        if let Some(p) = &self.publisher {
-            p.local_preview.store(enabled, Ordering::Release);
-            if enabled {
-                p.force_idr.store(true, Ordering::Release);
-            }
-        }
         if !enabled && self.core.currently_viewing_stream().is_none() {
             self.video_slot.clear();
         }
@@ -1252,6 +1323,9 @@ impl AppController {
         };
         match self.core.start_viewing(stream_id) {
             Ok(publisher_id) => {
+                if let Some(p) = &self.publisher {
+                    p.local_preview.store(false, Ordering::Release);
+                }
                 self.viewer_publisher = Some(publisher_id);
                 self.decoder = None;
                 self.video_slot.clear();
@@ -1327,6 +1401,12 @@ impl AppController {
             self.handle_net_event(ev);
         }
 
+        if let Some(p) = &self.publisher {
+            p.local_preview.store(
+                self.local_preview_enabled && self.core.currently_viewing_stream().is_none(),
+                Ordering::Release,
+            );
+        }
         if self.decoder.is_some() && self.core.currently_viewing_stream().is_none() {
             self.decoder = None;
             if !self.local_preview_enabled {
@@ -1656,6 +1736,7 @@ impl AppController {
                     match self.core.apply_manifest(manifest.clone()) {
                         Ok(_) => {
                             let _ = self.store.save_group(&manifest);
+                            self.saved_groups.clear();
                             self.pending_invite_sent = None;
                             self.sync_network_trust();
                             self.push_toast(
@@ -2222,6 +2303,40 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    #[ignore = "requires Windows Media Foundation"]
+    fn synthetic_preview_1080p() {
+        let mut encoder = H264Encoder::new(VideoPreset::Fluido, true).unwrap();
+        let mut frame = sincro_win::CapturedFrame {
+            width: 1920,
+            height: 1080,
+            bgra: vec![128; 1920 * 1080 * 4],
+            captured_at: Instant::now(),
+        };
+        let slot = VideoSlot::new();
+        let mut outputs = 0;
+        let start = Instant::now();
+        for i in 0..120 {
+            let offset = i * 1920 * 4;
+            frame.bgra[offset..offset + 1920 * 4].fill(225);
+            outputs += encoder
+                .encode_bgra(&frame.bgra, frame.width, frame.height)
+                .unwrap()
+                .len();
+            let (w, h, buf) = encoder.preview_bgra(&frame);
+            slot.put_bgra(w, h, buf);
+            let image = slot.take().unwrap();
+            assert_eq!(image.size, [1920, 1080]);
+            assert_eq!(image.pixels[i * 1920].r(), 225);
+        }
+        assert!(outputs > 0);
+        println!(
+            "{outputs} saídas em {:?}, encoder {}",
+            start.elapsed(),
+            encoder.name()
+        );
+    }
 
     #[test]
     fn decoder_shutdown_with_full_queue() {

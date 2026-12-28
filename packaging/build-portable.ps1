@@ -1,33 +1,32 @@
-﻿<#
-.SYNOPSIS
-    Empacota o Sincro em formato portátil (ZIP) para Windows 11 x64.
-    Não empacota instalador do Radmin nem runtimes web/Node/Python.
-#>
+﻿#Requires -Version 5.1
+# Gera a versão portátil para Windows x64 com o runtime C incorporado.
 $ErrorActionPreference = "Stop"
-
 $Root = Split-Path -Parent $PSScriptRoot
+$PreviousFlags = $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS
 Push-Location $Root
 try {
-    cargo build --release --workspace
-    if ($LASTEXITCODE -ne 0) { throw "Falha no cargo build --release" }
+    $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS = "-C target-feature=+crt-static"
+    cargo build --locked --release --workspace --target x86_64-pc-windows-msvc
+    if ($LASTEXITCODE -ne 0) { throw "Falha ao compilar o Sincro" }
 
-    $DistDir = Join-Path $Root "dist\Sincro-win64"
-    $ZipPath = Join-Path $Root "dist\Sincro-0.1.0-win64.zip"
-    if (Test-Path $DistDir) { Remove-Item -Recurse -Force $DistDir }
-    New-Item -ItemType Directory -Force -Path $DistDir | Out-Null
-
-    Copy-Item (Join-Path $Root "target\release\sincro.exe") $DistDir
-    Copy-Item (Join-Path $Root "target\release\sincro-probe.exe") $DistDir
-    if (Test-Path -LiteralPath "README.md") {
-        Copy-Item -LiteralPath "README.md" -Destination $DistDir
-    }
-    if (Test-Path -LiteralPath "docs\radmin-setup.md") {
-        Copy-Item -LiteralPath "docs\radmin-setup.md" -Destination (Join-Path $DistDir "COMO-USAR-RADMIN.md")
+    $Version = ((cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json).packages | Where-Object name -eq "sincro-app").version
+    if (!$Version) { throw "Versão do Sincro ausente" }
+    $Exe = Join-Path $Root "target\x86_64-pc-windows-msvc\release\sincro.exe"
+    $Binary = [IO.File]::ReadAllBytes($Exe)
+    $PeOffset = [BitConverter]::ToInt32($Binary, 60)
+    if ([BitConverter]::ToUInt16($Binary, $PeOffset + 4) -ne 0x8664) { throw "Executável não é x64" }
+    if ([Text.Encoding]::ASCII.GetString($Binary) -match '(VCRUNTIME|MSVCP)140\w*\.dll') {
+        throw "O executável ainda referencia o runtime dinâmico do Visual C++"
     }
 
-    if (Test-Path $ZipPath) { Remove-Item -Force $ZipPath }
-    Compress-Archive -Path "$DistDir\*" -DestinationPath $ZipPath
-    Write-Host "Pacote portátil gerado em: $ZipPath"
+    $Dist = Join-Path $Root "dist"
+    New-Item -ItemType Directory -Force -Path $Dist | Out-Null
+    Copy-Item -LiteralPath $Exe -Destination $Dist
+    $ZipPath = Join-Path $Dist "Sincro-$Version-win64.zip"
+    Compress-Archive -LiteralPath $Exe, "packaging\LEIA-ME.txt", "LICENSE-APACHE", "LICENSE-MIT" -DestinationPath $ZipPath -Force
+    Write-Host "Pacote portátil gerado em $ZipPath"
+    Get-FileHash -LiteralPath $Exe -Algorithm SHA256
 } finally {
+    $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS = $PreviousFlags
     Pop-Location
 }

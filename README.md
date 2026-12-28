@@ -6,6 +6,12 @@
 
 ![Entrada do Sincro em tema Eclipse](media/entrada.png)
 
+## Instalação no Windows
+
+O **sincro.exe** da release é portátil e já vem compilado para Windows 11 x64, com o runtime do Visual C++ vinculado estaticamente a partir da v0.1.1. Coloque o arquivo em uma pasta com permissão de escrita e abra com dois cliques. Se preferir o pacote com guia e licenças, extraia o ZIP **Sincro-…-win64.zip** antes de abrir. O arquivo *Source code* contém o código para desenvolvimento.
+
+Cada usuário tem sua própria identidade e configurações em `%LOCALAPPDATA%\Sincro`. Para instalar em outro PC, distribua apenas o executável ou o pacote portátil. No Windows 11 N, instale o [Media Feature Pack da Microsoft](https://support.microsoft.com/pt-br/windows/experience/platform-variants/media-feature-pack-for-windows-n).
+
 ## Primeira sala
 
 1. Conecte os computadores à mesma rede no [Radmin VPN](https://www.radmin-vpn.com/). Compartilhe a senha da rede separadamente e só com quem você conhece.
@@ -14,7 +20,17 @@
 4. Entrem na mesma sala. Clique em **Compartilhar tela**, escolha uma tela ou janela e confirme em **Iniciar transmissão**. Entrar na sala por si só não inicia a captura.
 5. Quem quiser assistir pode clicar na transmissão e ajustar o volume local de 0 a 100% ou silenciar.
 
+O Sincro procura o adaptador ativo do Radmin e tenta reencontrar membros aprovados do grupo. Se a escolha do adaptador for ambígua, selecione-o em **Configurações**. Se a descoberta falhar, use **Conectar por IP VPN** com o endereço do amigo no Radmin.
+
 ![Sala Jogos com o painel de amigos](media/sala.png)
+
+## Trocar de grupo
+
+Clique em **‹ Início** ao lado do nome Sincro. Isso encerra a transmissão ou a reprodução, sai da sala e guarda o grupo neste computador. Em **Meus grupos**, selecione o grupo que deseja abrir. Também é possível criar outro ou usar um convite.
+
+![Dois grupos salvos na tela inicial](media/grupos.png)
+
+Só um grupo do Sincro fica ativo por vez. O aplicativo reabre o último grupo ativo quando você inicia o programa. Para começar direto na lista, volte ao início antes de fechar. A lista é independente das redes do Radmin VPN. Se os amigos usam outra rede, conecte-se a ela pelo Radmin.
 
 Clique com o botão direito no nome de um amigo para ver as ações disponíveis. O líder pode **Passar liderança** ou **Interromper transmissão**. Em salas fixas, mantenha o dono do grupo conectado para confirmar uma mudança de liderança. Em salas temporárias, passe a liderança antes de sair para manter a sala aberta.
 
@@ -33,13 +49,13 @@ A imagem e o áudio são independentes. Você pode mostrar o monitor inteiro e e
 
 Abra o aplicativo antes de escolher o filtro. Use **Atualizar** se ele não aparecer. O filtro acompanha a árvore de processos do Windows. Ele não separa abas do navegador nem alcança um processo independente. Se houver várias instâncias principais com o mesmo nome, o áudio não inicia. Se o processo selecionado fechar, o envio de som para. Reinicie o compartilhamento para selecionar outra fonte.
 
-Para evitar retorno, o Sincro silencia a reprodução das outras telas enquanto você envia som. Se o vídeo travar, experimente 720p a 30 fps. A taxa de 60 fps depende do computador, do conteúdo e da rede.
+Para evitar retorno, o Sincro silencia a reprodução das outras telas enquanto você envia som. Se o vídeo travar, experimente 720p a 30 fps. A barra de transmissão mostra a taxa de quadros codificados e a meta do perfil. A prévia local usa a imagem antes da compressão. A taxa de 60 fps depende do computador e do conteúdo. A reprodução remota também depende da rede.
 
 ## Atualizações
 
 Ao abrir, o Sincro consulta a última versão estável no GitHub. Se houver uma versão mais nova, escolha baixar, aguarde a verificação do tamanho e do SHA-256 e confirme **Instalar e reiniciar**. Encerre a transmissão e a reprodução antes de instalar. A cópia anterior fica ao lado do programa em `sincro.exe.anterior`.
 
-Enquanto o repositório for privado, cada pessoa precisa de acesso ao projeto e do [GitHub CLI](https://cli.github.com/) autenticado em seu PC para receber avisos e baixar pelo aplicativo. O Sincro procura o CLI em `C:\Program Files\GitHub CLI\gh.exe`. Em repositório público, usa o curl do Windows sem login. O executável desta versão não tem assinatura digital de editor.
+O repositório é público. O Sincro consulta o GitHub com o curl do Windows, sem exigir login. O executável desta versão não tem assinatura digital de editor.
 
 ## Desenvolvimento
 
@@ -51,15 +67,15 @@ No Windows 11 x64, com Rust estável MSVC, ferramentas de compilação C++ e Win
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-cargo build --release --workspace --locked
+.\packaging\build-portable.ps1
 ```
 
 ### Publicar uma versão
 
-Altere `workspace.package.version` no Cargo.toml, rode `cargo check --workspace` para atualizar o Cargo.lock e repita os testes e a compilação acima. Envie o commit para a branch principal. Para publicar, por exemplo, a versão 0.1.1 a partir desse commit:
+Altere `workspace.package.version` no Cargo.toml, rode `cargo check --workspace` para atualizar o Cargo.lock e repita os testes e a compilação acima. Envie o commit para a branch principal. Para publicar, por exemplo, a versão 0.1.2 a partir desse commit:
 
 ```powershell
-gh release create v0.1.1 .\target\release\sincro.exe --target (git rev-parse HEAD) --title "Sincro 0.1.1" --generate-notes --latest
+gh release create v0.1.2 .\dist\sincro.exe .\dist\Sincro-0.1.2-win64.zip --target (git rev-parse HEAD) --title "Sincro 0.1.2" --generate-notes --latest
 ```
 
 O anexo precisa se chamar **sincro.exe**. Rascunhos e pré-lançamentos ficam fora da verificação automática.
