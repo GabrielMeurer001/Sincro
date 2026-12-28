@@ -2515,6 +2515,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
 
 [[package]]
+name = "opus1"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8371789de09e00d6805166461224f024848c1fd155c6df28da8c19eebcc3650d"
+
+[[package]]
 name = "orbclient"
 version = "0.3.55"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3339,7 +3345,7 @@ checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
 
 [[package]]
 name = "sincro-app"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bytes",
  "ed25519-dalek",
@@ -3362,7 +3368,7 @@ dependencies = [
 
 [[package]]
 name = "sincro-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64",
  "ed25519-dalek",
@@ -3379,7 +3385,7 @@ dependencies = [
 
 [[package]]
 name = "sincro-net"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bytes",
  "ed25519-dalek",
@@ -3398,7 +3404,7 @@ dependencies = [
 
 [[package]]
 name = "sincro-protocol"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64",
  "blake3",
@@ -3413,10 +3419,11 @@ dependencies = [
 
 [[package]]
 name = "sincro-win"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bytes",
  "fast_image_resize",
+ "opus1",
  "serde",
  "sincro-protocol",
  "tracing",

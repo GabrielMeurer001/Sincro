@@ -65,7 +65,7 @@ struct PublisherHandle {
     stop_flag: Arc<AtomicBool>,
     force_idr: Arc<AtomicBool>,
     local_preview: Arc<AtomicBool>,
-    subscribers: Arc<Mutex<Vec<PeerId>>>,
+    subscribers: Arc<Mutex<Vec<(PeerId, bool)>>>,
     join: Option<JoinHandle<()>>,
     audio: Option<JoinHandle<Result<(), String>>>,
     audio_stop: Arc<AtomicBool>,
@@ -230,7 +230,8 @@ pub struct AppController {
     net_cmd: Option<mpsc::Sender<NetCommand>>,
     publisher: Option<PublisherHandle>,
     decoder: Option<DecoderWorker>,
-    playback: Option<std::sync::mpsc::SyncSender<Vec<u8>>>,
+    opus_peers: BTreeSet<PeerId>,
+    playback: Option<std::sync::mpsc::SyncSender<(sincro_win::audio::Packet, u8)>>,
     pub muted: bool,
     pub volume: u8,
     _log_guard: Option<sincro_core::LogGuard>,
@@ -243,17 +244,6 @@ pub struct AppController {
     reconnect_backoff: BTreeMap<PeerId, (Instant, u64)>,
     ping_nonce: u64,
     pending_pings: BTreeMap<u64, (PeerId, Instant)>,
-}
-
-fn adjust_volume(pcm: &[u8], volume: u8) -> Vec<u8> {
-    let mut data = pcm.to_vec();
-    if volume < 100 {
-        for sample in data.as_chunks_mut::<2>().0 {
-            let value = i16::from_le_bytes(*sample) as i32;
-            sample.copy_from_slice(&((value * i32::from(volume) / 100) as i16).to_le_bytes());
-        }
-    }
-    data
 }
 
 impl AppController {
@@ -347,6 +337,7 @@ impl AppController {
             net_cmd: None,
             publisher: None,
             decoder: None,
+            opus_peers: BTreeSet::new(),
             playback: None,
             muted: false,
             volume: 100,
@@ -585,6 +576,7 @@ impl AppController {
             self.settings.nickname.clone(),
         );
         self.core.phase = AppPhase::SetupRequired;
+        self.opus_peers.clear();
         self.pending_pings.clear();
         self.reconnect_backoff.clear();
         self.last_keyframe_req_received.clear();
@@ -1085,7 +1077,7 @@ impl AppController {
         let local_preview = Arc::new(AtomicBool::new(
             self.local_preview_enabled && self.core.currently_viewing_stream().is_none(),
         ));
-        let subscribers = Arc::new(Mutex::new(Vec::<PeerId>::new()));
+        let subscribers = Arc::new(Mutex::new(Vec::<(PeerId, bool)>::new()));
 
         let stop_c = stop_flag.clone();
         let idr_c = force_idr.clone();
@@ -1122,8 +1114,6 @@ impl AppController {
                     m.encoder_hardware = encoder.is_hardware();
                 }
 
-                let mut next_frame = Instant::now();
-                let frame_interval = Duration::from_secs_f64(1.0 / f64::from(preset.target_fps()));
                 let started = Instant::now();
                 let mut seq = 1u64;
                 let mut fps_win = Instant::now();
@@ -1136,8 +1126,10 @@ impl AppController {
                         break;
                     }
 
-                    let current_subs: Vec<PeerId> =
-                        subs_c.lock().map(|g| g.clone()).unwrap_or_default();
+                    let current_subs: Vec<PeerId> = subs_c
+                        .lock()
+                        .map(|g| g.iter().map(|(id, _)| *id).collect())
+                        .unwrap_or_default();
                     let want_preview = preview_c.load(Ordering::Acquire);
 
                     // Pause encoding opportunistically when nobody is watching and local preview is off.
@@ -1199,15 +1191,6 @@ impl AppController {
                         bytes_in_win = 0;
                         fps_win = Instant::now();
                     }
-
-                    // Keep a fixed cadence without accumulating timer jitter or replaying missed frames.
-                    next_frame += frame_interval;
-                    let now = Instant::now();
-                    if next_frame > now {
-                        std::thread::sleep(next_frame - now);
-                    } else if now - next_frame >= frame_interval {
-                        next_frame = now;
-                    }
                 }
                 capture.stop();
             })
@@ -1225,18 +1208,25 @@ impl AppController {
             match std::thread::Builder::new()
                 .name("sincro-som".into())
                 .spawn(move || {
-                    sincro_win::audio::capture(&sound, &stop, |data| {
+                    sincro_win::audio::capture(&sound, &stop, |encoded, raw| {
                         if let Ok(ids) = listeners.lock()
                             && !ids.is_empty()
                         {
-                            let pcm = Bytes::copy_from_slice(data);
-                            for &to in ids.iter() {
+                            let packet = Bytes::copy_from_slice(encoded);
+                            for &(to, opus) in ids.iter() {
                                 if cmd.capacity() > 32 {
                                     let _ = cmd.try_send(NetCommand::SendControl {
                                         to,
-                                        message: ControlMessage::Audio {
-                                            stream_id,
-                                            pcm: pcm.clone(),
+                                        message: if opus {
+                                            ControlMessage::Opus {
+                                                stream_id,
+                                                packet: packet.clone(),
+                                            }
+                                        } else {
+                                            ControlMessage::Audio {
+                                                stream_id,
+                                                pcm: Bytes::copy_from_slice(raw),
+                                            }
                                         },
                                     });
                                 }
@@ -1383,7 +1373,12 @@ impl AppController {
         if let Some(pub_h) = &self.publisher
             && let Ok(mut g) = pub_h.subscribers.lock()
         {
-            *g = self.core.local_subscribers.iter().copied().collect();
+            *g = self
+                .core
+                .local_subscribers
+                .iter()
+                .map(|id| (*id, self.opus_peers.contains(id)))
+                .collect();
         }
     }
 
@@ -1589,6 +1584,7 @@ impl AppController {
                 }
             }
             NetEvent::PeerDisconnected { peer_id, reason } => {
+                self.opus_peers.remove(&peer_id);
                 self.core.set_peer_room(peer_id, None, self.now_ms());
                 if let Some(peer) = self.core.peers.get_mut(&peer_id) {
                     peer.status = PeerStatus::Offline;
@@ -1785,6 +1781,7 @@ impl AppController {
         match message {
             ControlMessage::Hello {
                 protocol_major,
+                protocol_minor,
                 group_id,
                 peer_id,
                 session_id,
@@ -1809,6 +1806,11 @@ impl AppController {
                 };
                 if group_id != manifest.body.group_id || peer_id != from {
                     return;
+                }
+                if protocol_minor >= sincro_protocol::OPUS_MINOR {
+                    self.opus_peers.insert(from);
+                } else {
+                    self.opus_peers.remove(&from);
                 }
                 let ep = self
                     .core
@@ -1837,6 +1839,7 @@ impl AppController {
                 self.sync_state_with_peer(from, manifest_revision);
             }
             ControlMessage::HelloAck {
+                protocol_minor,
                 accepted,
                 reason,
                 session_id,
@@ -1853,6 +1856,11 @@ impl AppController {
                         true,
                     );
                     return;
+                }
+                if protocol_minor >= sincro_protocol::OPUS_MINOR {
+                    self.opus_peers.insert(from);
+                } else {
+                    self.opus_peers.remove(&from);
                 }
                 let ep = self.core.peers.get(&from).and_then(|p| p.endpoint);
                 let tcp = self
@@ -1945,7 +1953,8 @@ impl AppController {
                     );
                 }
             }
-            ControlMessage::Audio { stream_id, pcm } => {
+            msg @ (ControlMessage::Audio { stream_id, .. }
+            | ControlMessage::Opus { stream_id, .. }) => {
                 if self.muted
                     || self.sending_audio()
                     || self.viewer_publisher != Some(from)
@@ -1957,6 +1966,12 @@ impl AppController {
                 {
                     return;
                 }
+                use sincro_win::audio::Packet;
+                let packet = match msg {
+                    ControlMessage::Audio { pcm, .. } => Packet::Pcm(pcm),
+                    ControlMessage::Opus { packet, .. } => Packet::Opus(packet),
+                    _ => return,
+                };
                 let tx = self.playback.get_or_insert_with(|| {
                     let (tx, rx) = std::sync::mpsc::sync_channel(8);
                     std::thread::spawn(move || {
@@ -1967,7 +1982,7 @@ impl AppController {
                     tx
                 });
                 if let Err(std::sync::mpsc::TrySendError::Disconnected(_)) =
-                    tx.try_send(adjust_volume(&pcm, self.volume))
+                    tx.try_send((packet, self.volume))
                 {
                     self.muted = true;
                     self.push_toast(
@@ -2294,14 +2309,6 @@ impl AppController {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn viewer_volume_scales_signed_stereo() {
-        let pcm = [0, 128, 255, 127];
-        assert_eq!(super::adjust_volume(&pcm, 100), pcm);
-        assert_eq!(super::adjust_volume(&pcm, 50), [0, 192, 255, 63]);
-        assert_eq!(super::adjust_volume(&pcm, 0), [0; 4]);
-    }
-
     use super::*;
 
     #[test]

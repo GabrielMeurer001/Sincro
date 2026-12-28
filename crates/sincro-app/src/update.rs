@@ -31,6 +31,7 @@ struct Asset {
 pub struct Update {
     pub version: Version,
     asset: Asset,
+    signature_id: u64,
     private: bool,
 }
 
@@ -52,6 +53,12 @@ fn select(data: &[u8], private: bool, current: &str) -> io::Result<Option<Update
     {
         return Ok(None);
     }
+    let signature_id = release
+        .assets
+        .iter()
+        .find(|a| a.name == "sincro.exe.sig" && a.size == 64)
+        .ok_or_else(|| io::Error::other("Assinatura da versão ausente"))?
+        .id;
     let asset = release
         .assets
         .into_iter()
@@ -68,6 +75,7 @@ fn select(data: &[u8], private: bool, current: &str) -> io::Result<Option<Update
     Ok(Some(Update {
         version,
         asset,
+        signature_id,
         private,
     }))
 }
@@ -168,8 +176,32 @@ impl Drop for Download {
     }
 }
 
+fn verify_signature(
+    key: &[u8; 32],
+    version: &Version,
+    digest: &str,
+    signature: &[u8],
+) -> io::Result<()> {
+    let message = format!("Sincro/windows-x64/v{version}/{digest}");
+    let key = ed25519_dalek::VerifyingKey::from_bytes(key).map_err(io::Error::other)?;
+    let sig = ed25519_dalek::Signature::from_slice(signature).map_err(io::Error::other)?;
+    key.verify_strict(message.as_bytes(), &sig)
+        .map_err(io::Error::other)
+}
+
 impl Update {
     fn download(&self, exe: &Path) -> io::Result<Download> {
+        let mut signature = Vec::with_capacity(64);
+        fetch(Some(self.signature_id), self.private, 64, &mut signature)?;
+        verify_signature(
+            include_bytes!("../assets/release.pub"),
+            &self.version,
+            self.asset
+                .digest
+                .as_deref()
+                .ok_or_else(|| io::Error::other("SHA-256 ausente"))?,
+            &signature,
+        )?;
         let path = exe.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
         let mut file = File::create_new(&path)?;
         let download = Download(path);
@@ -357,7 +389,7 @@ mod tests {
     #[test]
     fn stable_releases_only_and_no_downgrade() {
         let mut json = serde_json::json!({"tag_name":"v0.10.0","draft":false,"prerelease":false,
-            "assets":[{"name":"sincro.exe","size":8,"digest":format!("sha256:{}","1".repeat(64)),"id":42}]});
+            "assets":[{"name":"sincro.exe","size":8,"digest":format!("sha256:{}","1".repeat(64)),"id":42},{"name":"sincro.exe.sig","size":64,"id":43}]});
         let check = |j: &serde_json::Value, v| select(j.to_string().as_bytes(), false, v);
         assert!(check(&json, "0.9.9").unwrap().is_some());
         assert!(check(&json, "0.10.0").unwrap().is_none());
@@ -365,8 +397,24 @@ mod tests {
         json["prerelease"] = true.into();
         assert!(check(&json, "0.9.9").unwrap().is_none());
         json["prerelease"] = false.into();
+        let mut unsigned = json.clone();
+        unsigned["assets"].as_array_mut().unwrap().pop();
+        assert!(check(&unsigned, "0.9.9").is_err());
         json["assets"][0]["digest"] = serde_json::Value::Null;
         assert!(check(&json, "0.9.9").is_err());
+    }
+
+    #[test]
+    fn signature_binds_version_and_digest() {
+        use ed25519_dalek::{Signer, SigningKey};
+        let key = SigningKey::from_bytes(&[7; 32]);
+        let public = key.verifying_key().to_bytes();
+        let sig = key.sign(b"Sincro/windows-x64/v1.0.0/sha256:abc").to_bytes();
+        let version = Version::new(1, 0, 0);
+        assert!(verify_signature(&public, &version, "sha256:abc", &sig).is_ok());
+        assert!(verify_signature(&public, &version, "sha256:xyz", &sig).is_err());
+        assert!(verify_signature(&public, &Version::new(1, 0, 1), "sha256:abc", &sig).is_err());
+        assert!(verify_signature(&public, &version, "sha256:abc", &[0; 64]).is_err());
     }
 
     #[test]
@@ -396,6 +444,22 @@ mod tests {
         fs::remove_dir(dir).unwrap();
     }
 
+    #[test]
+    #[ignore = "requires signed portable release"]
+    fn local_signature() {
+        let dist = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../dist");
+        let digest = format!(
+            "sha256:{:x}",
+            Sha256::digest(fs::read(dist.join("sincro.exe")).unwrap())
+        );
+        verify_signature(
+            include_bytes!("../assets/release.pub"),
+            &Version::parse(CURRENT).unwrap(),
+            &digest,
+            &fs::read(dist.join("sincro.exe.sig")).unwrap(),
+        )
+        .unwrap();
+    }
     #[test]
     #[ignore = "requires a published GitHub Release"]
     fn github_roundtrip() {

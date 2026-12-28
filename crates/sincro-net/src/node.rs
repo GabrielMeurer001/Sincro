@@ -398,7 +398,10 @@ impl PeerNode {
                             });
                         }
                         NetCommand::SendControl { to, message } => {
-                            let audio = matches!(message, ControlMessage::Audio { .. });
+                            let audio = matches!(
+                                message,
+                                ControlMessage::Audio { .. } | ControlMessage::Opus { .. }
+                            );
                             let id_num = msg_seq.fetch_add(1, Ordering::Relaxed);
                             if let Ok(frame) = encode_control_frame(&ControlEnvelope {
                                 message_id: id_num,
@@ -1111,9 +1114,9 @@ mod tests {
             Some(NetEvent::PeerConnected { .. })
         ));
         let stream_id = uuid::Uuid::new_v4();
-        let audio = ControlMessage::Audio {
+        let audio = ControlMessage::Opus {
             stream_id,
-            pcm: Bytes::from_static(&[1, 2, 3, 4]),
+            packet: Bytes::from_static(&[1; 320]),
         };
         owner
             .send_command(NetCommand::SendControl {
@@ -1126,7 +1129,7 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            matches!(received,Some(NetEvent::ControlReceived{message:ControlMessage::Audio{stream_id:id,pcm},..}) if id==stream_id && pcm.as_ref()==[1,2,3,4])
+            matches!(received,Some(NetEvent::ControlReceived{message:ControlMessage::Opus{stream_id:id,packet},..}) if id==stream_id && packet.as_ref()==[1;320])
         );
         // Revoke member on owner and disconnect.
         owner

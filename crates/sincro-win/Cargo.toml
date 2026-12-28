@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+opus1 = "0.3"
 wasapi = "0.29"
 bytes.workspace = true
 fast_image_resize = "6"

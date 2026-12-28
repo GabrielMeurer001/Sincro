@@ -13,7 +13,9 @@ use thiserror::Error;
 use uuid::Uuid;
 
 pub const PROTOCOL_MAJOR: u16 = 1;
-pub const PROTOCOL_MINOR: u16 = 1;
+pub const PROTOCOL_MINOR: u16 = 2;
+pub const OPUS_MINOR: u16 = 2;
+pub const OPUS_PACKET_BYTES: usize = 320;
 
 pub const MAX_GROUP_MEMBERS: usize = 5;
 pub const MAX_VIEWERS_PER_PUBLISHER: usize = 4;

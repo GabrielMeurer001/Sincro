@@ -1,3 +1,5 @@
+use opus1::{Bitrate, Channels, OpusDecoder, OpusEncoder, SampleRate};
+use sincro_protocol::OPUS_PACKET_BYTES;
 use std::{
     collections::BTreeMap,
     sync::atomic::{AtomicBool, Ordering},
@@ -107,7 +109,25 @@ pub enum Source {
     Only(Application),
 }
 
-pub fn capture(source: &Source, stop: &AtomicBool, mut send: impl FnMut(&[u8])) -> Result<()> {
+const SAMPLES: usize = 960;
+fn new_encoder() -> Result<OpusEncoder> {
+    let mut enc = OpusEncoder::new(
+        SampleRate::Hz48000,
+        Channels::Stereo,
+        opus1::Application::Audio,
+    )?;
+    enc.set_bitrate(Bitrate::BitsPerSecond(
+        std::num::NonZeroU32::new(128000).ok_or("bitrate inválido")?,
+    ));
+    enc.set_vbr(false);
+    Ok(enc)
+}
+
+pub fn capture(
+    source: &Source,
+    stop: &AtomicBool,
+    mut send: impl FnMut(&[u8], &[u8]),
+) -> Result<()> {
     let _apt = Apartment::new()?;
     let (target, include) = match source {
         Source::Computer => (None, false),
@@ -135,6 +155,10 @@ pub fn capture(source: &Source, stop: &AtomicBool, mut send: impl FnMut(&[u8])) 
     )?;
     let event = client.set_get_eventhandle()?;
     let input = client.get_audiocaptureclient()?;
+    let mut encoder = new_encoder()?;
+    let mut samples = [0i16; SAMPLES * 2];
+    let mut used = 0;
+    let mut opus = [0; OPUS_PACKET_BYTES];
     let mut data = [0u8; 19200];
     client.start_stream()?;
     while !stop.load(Ordering::Acquire) {
@@ -148,11 +172,22 @@ pub fn capture(source: &Source, stop: &AtomicBool, mut send: impl FnMut(&[u8])) 
         }
         let (frames, info) = input.read_from_device(&mut data)?;
         if info.flags.silent {
+            used = 0;
             continue;
         }
-        for chunk in data[..frames as usize * 4].chunks(3840) {
-            if !stop.load(Ordering::Acquire) && !chunk.is_empty() {
-                send(chunk);
+        for bytes in data[..frames as usize * 4].as_chunks::<2>().0 {
+            samples[used] = i16::from_le_bytes(*bytes);
+            used += 1;
+            if used == samples.len() {
+                let n = encoder.encode_i16(&samples, SAMPLES, &mut opus)?;
+                if n != opus.len() {
+                    return Err("Tamanho Opus inesperado".into());
+                }
+                if !stop.load(Ordering::Acquire) {
+                    let pcm = samples.map(i16::to_le_bytes);
+                    send(&opus, pcm.as_flattened());
+                }
+                used = 0;
             }
         }
     }
@@ -160,7 +195,23 @@ pub fn capture(source: &Source, stop: &AtomicBool, mut send: impl FnMut(&[u8])) 
     Ok(())
 }
 
-pub fn playback(rx: std::sync::mpsc::Receiver<Vec<u8>>) -> Result<()> {
+fn adjust_volume(pcm: &[u8], volume: u8) -> Vec<u8> {
+    let mut data = pcm.to_vec();
+    if volume < 100 {
+        for sample in data.as_chunks_mut::<2>().0 {
+            let value = i16::from_le_bytes(*sample) as i32;
+            sample.copy_from_slice(&((value * i32::from(volume) / 100) as i16).to_le_bytes());
+        }
+    }
+    data
+}
+
+pub enum Packet {
+    Opus(bytes::Bytes),
+    Pcm(bytes::Bytes),
+}
+
+pub fn playback(rx: std::sync::mpsc::Receiver<(Packet, u8)>) -> Result<()> {
     let _apt = Apartment::new()?;
     let device = DeviceEnumerator::new()?.get_default_device(Direction::Render)?;
     let mut client = device.get_iaudioclient()?;
@@ -175,7 +226,24 @@ pub fn playback(rx: std::sync::mpsc::Receiver<Vec<u8>>) -> Result<()> {
     )?;
     let output = client.get_audiorenderclient()?;
     client.start_stream()?;
-    while let Ok(packet) = rx.recv() {
+    let mut decoder = OpusDecoder::new(SampleRate::Hz48000, Channels::Stereo)?;
+    let mut samples = [0i16; SAMPLES * 2];
+    while let Ok((packet, volume)) = rx.recv() {
+        let bytes;
+        let pcm = match &packet {
+            Packet::Pcm(raw) => raw.as_ref(),
+            Packet::Opus(encoded) => {
+                if !matches!(
+                    decoder.decode_i16(encoded, SAMPLES, &mut samples),
+                    Ok(SAMPLES)
+                ) {
+                    continue;
+                }
+                bytes = samples.map(i16::to_le_bytes);
+                bytes.as_flattened()
+            }
+        };
+        let packet = adjust_volume(pcm, volume);
         for _ in 0..10 {
             if client.get_available_space_in_frames()? as usize >= packet.len() / 4 {
                 output.write_to_device(&packet, None)?;
@@ -192,15 +260,51 @@ mod tests {
     use super::*;
 
     #[test]
+    fn viewer_volume_scales_signed_stereo() {
+        let pcm = [0, 128, 255, 127];
+        assert_eq!(super::adjust_volume(&pcm, 100), pcm);
+        assert_eq!(super::adjust_volume(&pcm, 50), [0, 192, 255, 63]);
+        assert_eq!(super::adjust_volume(&pcm, 0), [0; 4]);
+    }
+
+    #[test]
+    fn opus_roundtrip_stereo() {
+        let mut encoder = new_encoder().unwrap();
+        let mut decoder = OpusDecoder::new(SampleRate::Hz48000, Channels::Stereo).unwrap();
+        let mut input = [0i16; SAMPLES * 2];
+        for (i, pair) in input.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+            pair[0] = ((i % 100) as i16 - 50) * 200;
+        }
+        let mut encoded = [0; OPUS_PACKET_BYTES];
+        assert_eq!(
+            encoder.encode_i16(&input, SAMPLES, &mut encoded).unwrap(),
+            320
+        );
+        let mut out = [0i16; SAMPLES * 2];
+        assert_eq!(
+            decoder.decode_i16(&encoded, SAMPLES, &mut out).unwrap(),
+            SAMPLES
+        );
+        assert!(
+            out.as_chunks::<2>()
+                .0
+                .iter()
+                .any(|[l, r]| l.abs_diff(*r) > 100)
+        );
+    }
+
+    #[test]
     fn absent_filter_never_falls_back_to_the_full_mix() {
         let missing = Application {
             pid: u32::MAX,
             name: "missing.exe".into(),
         };
         assert!(
-            capture(&Source::Only(missing), &AtomicBool::new(true), |_| panic!(
-                "unexpected sound"
-            ))
+            capture(
+                &Source::Only(missing),
+                &AtomicBool::new(true),
+                |_, _| panic!("unexpected sound")
+            )
             .is_err()
         );
     }
@@ -213,13 +317,13 @@ mod tests {
             .find(|a| a.name == "discord.exe")
             .expect("Discord running");
         for source in [Source::Except(discord.clone()), Source::Only(discord)] {
-            capture(&source, &AtomicBool::new(true), |_| {
+            capture(&source, &AtomicBool::new(true), |_, _| {
                 panic!("unexpected sample")
             })
             .unwrap();
         }
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        tx.send(vec![0u8; 1920]).unwrap();
+        tx.send((Packet::Pcm(vec![0u8; 1920].into()), 100)).unwrap();
         drop(tx);
         playback(rx).unwrap();
     }

@@ -89,16 +89,67 @@ mod imp {
     };
     use windows_capture::window::Window;
 
+    // WGC timestamps use 100 ns ticks. Keep fractional refresh periods across callbacks.
+    struct Cadence {
+        next: i64,
+        period: i64,
+    }
+    impl Cadence {
+        fn new(fps: u32) -> Self {
+            Self {
+                next: 0,
+                period: 10_000_000 / i64::from(fps.clamp(1, 60)),
+            }
+        }
+        fn accept(&mut self, now: i64) -> bool {
+            if now + 5000 < self.next {
+                return false;
+            }
+            if self.next == 0 || now - self.next >= self.period {
+                self.next = now;
+            }
+            self.next += self.period;
+            true
+        }
+    }
+    #[test]
+    fn high_refresh_does_not_quantize_60_to_48() {
+        let mut last = -160000;
+        let old = (0..144)
+            .filter(|i| {
+                let t = i * 10_000_000 / 144;
+                if t - last < 160000 {
+                    return false;
+                }
+                last = t;
+                true
+            })
+            .count();
+        assert_eq!(old, 48);
+        for hz in [60, 75, 120, 144, 165, 240] {
+            for fps in [20, 30, 60] {
+                let mut cadence = Cadence::new(fps);
+                let count = (0..hz * 10)
+                    .filter(|i| cadence.accept(i * 10_000_000 / hz))
+                    .count();
+                assert_eq!(count, fps as usize * 10);
+            }
+        }
+    }
     struct WgcHandler {
+        cadence: Cadence,
         slot: Arc<LatestFrameSlot>,
     }
 
     impl GraphicsCaptureApiHandler for WgcHandler {
-        type Flags = Arc<LatestFrameSlot>;
+        type Flags = (Arc<LatestFrameSlot>, u32);
         type Error = String;
 
         fn new(ctx: Context<Self::Flags>) -> Result<Self, Self::Error> {
-            Ok(Self { slot: ctx.flags })
+            Ok(Self {
+                slot: ctx.flags.0,
+                cadence: Cadence::new(ctx.flags.1),
+            })
         }
 
         fn on_frame_arrived(
@@ -106,6 +157,12 @@ mod imp {
             frame: &mut WcFrame,
             _control: InternalCaptureControl,
         ) -> Result<(), Self::Error> {
+            if !self
+                .cadence
+                .accept(frame.timestamp().map_err(|e| e.to_string())?.Duration)
+            {
+                return Ok(());
+            }
             let mut buffer = frame.buffer().map_err(|e| e.to_string())?;
             let width = buffer.width();
             let height = buffer.height();
@@ -227,9 +284,12 @@ mod imp {
             } else {
                 CursorCaptureSettings::WithoutCursor
             };
-            let min_interval = MinimumUpdateIntervalSettings::Custom(Duration::from_millis(
-                (1000 / target_fps.max(1)) as u64,
-            ));
+            let min_interval =
+                if GraphicsCaptureApi::is_minimum_update_interval_supported().unwrap_or(false) {
+                    MinimumUpdateIntervalSettings::Custom(Duration::ZERO)
+                } else {
+                    MinimumUpdateIntervalSettings::Default
+                };
 
             let control = match source.kind {
                 SourceKind::Monitor => {
@@ -243,7 +303,7 @@ mod imp {
                         min_interval,
                         DirtyRegionSettings::Default,
                         ColorFormat::Bgra8,
-                        slot.clone(),
+                        (slot.clone(), target_fps),
                     );
                     WgcHandler::start_free_threaded(settings).map_err(|e| e.to_string())?
                 }
@@ -260,7 +320,7 @@ mod imp {
                         min_interval,
                         DirtyRegionSettings::Default,
                         ColorFormat::Bgra8,
-                        slot.clone(),
+                        (slot.clone(), target_fps),
                     );
                     WgcHandler::start_free_threaded(settings).map_err(|e| e.to_string())?
                 }

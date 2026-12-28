@@ -12,7 +12,13 @@
 
 ![Sala Jogos com a lista de amigos, a sala ativa em verde e o botão Compartilhar tela no canto inferior direito](media/sala.png)
 
-## Novidades da 0.2.0
+## Novidades da 0.3.0
+
+- **Vídeo** — O Sincro escolhe os quadros pelo horário de captura. Isso evita que o intervalo mínimo de 16 ms limite o perfil de 60 FPS a 48 FPS em uma fonte regular de 144 Hz. O contador mostra o que foi codificado. Uma tela parada pode gerar menos quadros.
+- **Áudio** — Entre PCs atualizados, o som estéreo usa Opus a 128 kbit/s. Para quem ainda usa a versão anterior, a transmissão mantém o PCM de 1.536 kbit/s. Os valores excluem os cabeçalhos de rede.
+- **Atualizações** — A partir desta instalação, o aplicativo exige assinatura Ed25519 para atualizar o executável.
+
+## Navegação
 
 Os bichinhos agora identificam grupos e amigos. Na barra à esquerda, a casa leva aos grupos salvos, o ícone de pessoas abre os convites e o último botão abre as configurações. A sala selecionada aparece em verde-menta. Para transmitir, procure o botão pêssego **Compartilhar tela**.
 
@@ -81,7 +87,7 @@ A prévia local mostra a imagem antes da compressão. A taxa de 60 FPS é uma me
 
 O Sincro consulta a última versão estável no GitHub ao abrir, sem exigir login. Para consultar manualmente, abra **Configurações → Perfil → Verificar atualizações**.
 
-Encerre a transmissão e a reprodução, baixe a versão oferecida e aguarde a verificação do tamanho e do SHA-256. Clique em **Instalar e reiniciar**. A cópia anterior fica ao lado do programa em `sincro.exe.anterior`. O executável ainda não tem assinatura digital de editor.
+Encerre a transmissão e a reprodução, baixe a versão oferecida e aguarde a verificação do tamanho e do SHA-256. Clique em **Instalar e reiniciar**. A cópia anterior fica ao lado do programa em `sincro.exe.anterior`. O atualizador instalado a partir da versão 0.3.0 confere também a assinatura Ed25519 da versão e do SHA-256 com uma chave pública embutida. A primeira atualização de uma versão antiga para a 0.3.0 ainda usa a verificação anterior. A assinatura cobre o executável do atualizador automático, não o ZIP. O Windows ainda pode mostrar um aviso de editor desconhecido porque o executável não tem certificado Authenticode.
 
 ## Desenvolvimento
 
@@ -102,11 +108,17 @@ Altere `workspace.package.version` no Cargo.toml, execute `cargo check --workspa
 
 ```powershell
 $version = ((cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json).packages | Where-Object name -eq "sincro-app").version
-gh release create "v$version" .\dist\sincro.exe ".\dist\Sincro-$version-win64.zip" --target (git rev-parse HEAD) --title "Sincro $version" --generate-notes --latest
+cargo run --locked -p sincro-app --example sign_release
+if ($LASTEXITCODE) { throw "Falha ao assinar" }
+cargo test --locked -p sincro-app --bin sincro local_signature -- --ignored
+if ($LASTEXITCODE) { throw "Assinatura inválida" }
+gh release create "v$version" .\dist\sincro.exe .\dist\sincro.exe.sig ".\dist\Sincro-$version-win64.zip" --target (git rev-parse HEAD) --title "Sincro $version" --generate-notes --latest
 ```
 
-O atualizador procura o anexo **sincro.exe**. Rascunhos e pré-lançamentos ficam fora da verificação automática.
+O atualizador exige os anexos **sincro.exe** e **sincro.exe.sig**. A chave privada do publicador está protegida pelo DPAPI da conta Windows que a criou, fora do repositório. Preserve o perfil e a chave em backup protegido. Perder o acesso à chave impede assinar para clientes já instalados. Rascunhos e pré-lançamentos ficam fora da verificação automática.
 
 ## Licenças
 
 O código do Sincro está disponível sob a [licença MIT](LICENSE-MIT) ou a [licença Apache 2.0](LICENSE-APACHE), à sua escolha. As fontes [Baloo 2](crates/sincro-app/assets/fontes/OFL-Baloo2.txt) e [Nunito](crates/sincro-app/assets/fontes/OFL-Nunito.txt) usam a SIL Open Font License 1.1.
+
+A implementação de Opus inclui os [avisos de licença de opus1 e libopus](packaging/Opus-LICENSE.txt).

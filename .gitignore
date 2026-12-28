@@ -30,3 +30,4 @@ Thumbs.db
 *.h264
 *.nv12
 *.raw
+*.dpapi

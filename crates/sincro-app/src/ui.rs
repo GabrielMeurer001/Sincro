@@ -82,6 +82,7 @@ impl SincroApp {
 
     pub fn new(cc: &eframe::CreationContext<'_>, ctrl: AppController) -> Self {
         style::apply(&cc.egui_ctx);
+        let _ = ctrl.video_slot.repaint.set(cc.egui_ctx.clone());
         let onboarding_nick = ctrl.settings.nickname.clone();
         let share_preset = ctrl.settings.default_preset;
         let radmin_path_input = ctrl.settings.radmin_custom_path.clone().unwrap_or_default();
@@ -1453,9 +1454,10 @@ impl SincroApp {
                 ui.label(muted(&self.updater.message, 14.));
             }
         });
-        ui.collapsing("Licenças das fontes", |ui| {
+        ui.collapsing("Licenças de terceiros", |ui| {
             for (name, license) in [
                 ("Baloo 2", include_str!("../assets/fontes/OFL-Baloo2.txt")),
+                ("Opus", include_str!("../../../packaging/Opus-LICENSE.txt")),
                 ("Nunito", include_str!("../assets/fontes/OFL-Nunito.txt")),
             ] {
                 ui.collapsing(name, |ui| {
@@ -1793,7 +1795,7 @@ impl eframe::App for SincroApp {
                 || self.ctrl.core.currently_viewing_stream().is_some(),
         );
 
-        // Smooth repaint cadence: 30-60 Hz while video active, low CPU (~4 Hz) when idle.
+        // Video frames request an immediate redraw. Keep polling for network and audio events.
 
         ctx.request_repaint_after(if video_active {
             Duration::from_millis(16)

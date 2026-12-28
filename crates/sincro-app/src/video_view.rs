@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 #[derive(Default)]
 pub struct VideoSlot {
     latest: Mutex<Option<ColorImage>>,
+    pub repaint: std::sync::OnceLock<egui::Context>,
 }
 
 impl VideoSlot {
@@ -23,9 +24,7 @@ impl VideoSlot {
             [width as usize, height as usize],
             &rgba[..expected],
         );
-        if let Ok(mut g) = self.latest.lock() {
-            *g = Some(img);
-        }
+        self.put(img);
     }
 
     pub fn put_bgra(&self, width: u32, height: u32, bgra: &[u8]) {
@@ -39,8 +38,16 @@ impl VideoSlot {
             .iter()
             .map(|&[b, g, r, _]| Color32::from_rgb(r, g, b))
             .collect();
+        self.put(ColorImage { size, pixels });
+    }
+
+    fn put(&self, image: ColorImage) {
         if let Ok(mut slot) = self.latest.lock() {
-            *slot = Some(ColorImage { size, pixels });
+            let wake = slot.replace(image).is_none();
+            drop(slot);
+            if wake && let Some(ctx) = self.repaint.get() {
+                ctx.request_repaint();
+            }
         }
     }
 

@@ -183,6 +183,10 @@ pub enum ControlMessage {
         revision: u64,
         stream_id: StreamId,
     },
+    Opus {
+        stream_id: StreamId,
+        packet: bytes::Bytes,
+    },
 }
 
 pub fn encode_control_frame(env: &ControlEnvelope) -> Result<Vec<u8>, ProtocolError> {
@@ -240,6 +244,11 @@ pub fn decode_control_payload(payload: &[u8]) -> Result<ControlEnvelope, Protoco
     {
         return Err(ProtocolError::LimitExceeded("áudio PCM"));
     }
+    if let ControlMessage::Opus { packet, .. } = &env.message
+        && packet.len() != crate::OPUS_PACKET_BYTES
+    {
+        return Err(ProtocolError::LimitExceeded("áudio Opus"));
+    }
     Ok(env)
 }
 
@@ -260,6 +269,21 @@ pub fn decode_control_frame(frame: &[u8]) -> Result<ControlEnvelope, ProtocolErr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opus_packet_size() {
+        for size in [0, 319, 320, 321] {
+            let frame = encode_control_frame(&ControlEnvelope {
+                message_id: 1,
+                message: ControlMessage::Opus {
+                    stream_id: uuid::Uuid::new_v4(),
+                    packet: bytes::Bytes::from(vec![0; size]),
+                },
+            })
+            .unwrap();
+            assert_eq!(decode_control_frame(&frame).is_ok(), size == 320);
+        }
+    }
 
     #[test]
     fn pcm_requires_complete_stereo_frames_and_at_most_twenty_ms() {

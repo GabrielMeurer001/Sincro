@@ -22,8 +22,9 @@ try {
     $Dist = Join-Path $Root "dist"
     New-Item -ItemType Directory -Force -Path $Dist | Out-Null
     Copy-Item -LiteralPath $Exe -Destination $Dist
+    Remove-Item -LiteralPath (Join-Path $Dist "sincro.exe.sig") -ErrorAction SilentlyContinue
     $ZipPath = Join-Path $Dist "Sincro-$Version-win64.zip"
-    Compress-Archive -LiteralPath $Exe, "packaging\LEIA-ME.txt", "LICENSE-APACHE", "LICENSE-MIT", "crates\sincro-app\assets\fontes\OFL-Baloo2.txt", "crates\sincro-app\assets\fontes\OFL-Nunito.txt" -DestinationPath $ZipPath -Force
+    Compress-Archive -LiteralPath $Exe, "packaging\LEIA-ME.txt", "packaging\Opus-LICENSE.txt", "LICENSE-APACHE", "LICENSE-MIT", "crates\sincro-app\assets\fontes\OFL-Baloo2.txt", "crates\sincro-app\assets\fontes\OFL-Nunito.txt" -DestinationPath $ZipPath -Force
     Write-Host "Pacote portátil gerado em $ZipPath"
     Get-FileHash -LiteralPath $Exe -Algorithm SHA256
 } finally {
