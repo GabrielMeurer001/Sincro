@@ -68,6 +68,7 @@ pub enum NetEvent {
         from: PeerId,
         from_public_key: [u8; 32],
         remote_ip: IpAddr,
+        protocol_minor: u16,
         message: ControlMessage,
     },
     VideoFrameReceived {
@@ -85,6 +86,7 @@ pub enum NetEvent {
 
 #[derive(Debug)]
 pub enum NetCommand {
+    ClosureContacts(Vec<[u8; 32]>),
     ConnectPeer {
         addr: SocketAddr,
         expected_key: Option<[u8; 32]>,
@@ -328,6 +330,7 @@ impl PeerNode {
                 let mut cmd_rx = cmd_rx;
                 while let Some(cmd) = cmd_rx.recv().await {
                     match cmd {
+                        NetCommand::ClosureContacts(keys) => trust.set_closure_contacts(keys),
                         NetCommand::ConnectPeer {
                             addr,
                             expected_key,
@@ -720,6 +723,7 @@ async fn handle_quic_connection(
                         from: remote_peer_id,
                         from_public_key: remote_pubkey,
                         remote_ip: remote_addr.ip(),
+                        protocol_minor: u16::from_le_bytes([hdr[6], hdr[7]]),
                         message: env.message,
                     })
                     .await
@@ -910,6 +914,7 @@ async fn run_tcp_tls_session<S>(
                         from: remote_peer_id,
                         from_public_key: remote_pubkey,
                         remote_ip: remote_addr.ip(),
+                        protocol_minor: u16::from_le_bytes([hdr[6], hdr[7]]),
                         message: env.message,
                     })
                     .await;

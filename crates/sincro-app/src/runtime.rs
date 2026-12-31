@@ -3,14 +3,14 @@ use bytes::Bytes;
 use ed25519_dalek::SigningKey;
 use rand::Rng;
 use sincro_core::{
-    AppPhase, AppSettings, CoreState, DataStore, HEARTBEAT_INTERVAL_MS, PeerStatus,
+    AppPhase, AppSettings, ClosedGroup, CoreState, DataStore, HEARTBEAT_INTERVAL_MS, PeerStatus,
     SecretProtector, StoredPeerEntry, StoredPeers, ViewPhase,
 };
 use sincro_net::{NetCommand, NetConfig, NetEvent, PeerNode};
 use sincro_protocol::control::{ControlMessage, PeerEndpointInfo, RoomParticipantInfo};
 use sincro_protocol::{
-    InviteToken, MIN_KEYFRAME_INTERVAL_MS, PROTOCOL_MAJOR, PROTOCOL_MINOR, PeerId, RoomId,
-    StreamId, StreamInfo, VideoPreset,
+    GroupId, InviteToken, MIN_KEYFRAME_INTERVAL_MS, PROTOCOL_MAJOR, PROTOCOL_MINOR, PeerId, RoomId,
+    SignedGroupManifest, StreamId, StreamInfo, VideoPreset,
 };
 use sincro_win::{
     CaptureSession, CaptureSource, H264Decoder, H264Encoder, MftDescriptor, NetworkAdapterInfo,
@@ -203,9 +203,18 @@ impl Drop for DecoderWorker {
     }
 }
 
+#[derive(PartialEq, Clone, Copy)]
+pub enum JoinStatus {
+    Connecting,
+    Sent,
+    Received,
+    Failed,
+}
+
 pub struct AppController {
     rt: Option<Runtime>,
     pub saved_groups: Vec<sincro_protocol::SignedGroupManifest>,
+    closed_groups: Vec<ClosedGroup>,
     store: DataStore,
     signing_key: SigningKey,
     pub settings: AppSettings,
@@ -223,6 +232,8 @@ pub struct AppController {
     pub config_warning: Option<String>,
     pub local_preview_enabled: bool,
     pub pending_invite_sent: Option<InviteToken>,
+    pub join_status: JoinStatus,
+    join_started: Instant,
     pub viewer_publisher: Option<PeerId>,
     pub share_sources: Vec<CaptureSource>,
 
@@ -259,7 +270,9 @@ impl AppController {
         {
             let _ = controller.launch_radmin();
         }
-        if controller.core.manifest.is_some() && controller.active_adapter.is_some() {
+        if (controller.core.manifest.is_some() || controller.has_closure_contacts())
+            && controller.active_adapter.is_some()
+        {
             controller.restart_network();
         }
         Ok(controller)
@@ -290,8 +303,22 @@ impl AppController {
             })
             .ok();
         let mut core = CoreState::new(pub_key, settings.nickname.clone());
+        let mut closed_groups = store.closed_groups().map_err(|err| err.to_string())?;
 
         match store.load_group() {
+            Ok(Some(m)) if m.is_closed() || closed_groups.iter().any(|c| c.proof.closes(&m)) => {
+                if m.is_closed() && !closed_groups.iter().any(|c| c.proof.closes(&m)) {
+                    closed_groups.push(
+                        store
+                            .record_closure(&m, m.clone(), true)
+                            .map_err(|e| e.to_string())?,
+                    );
+                } else {
+                    std::fs::remove_file(store.group_path()).map_err(|e| e.to_string())?;
+                }
+                config_warning = Some("O dono encerrou o grupo anterior.".into());
+                core.phase = AppPhase::SetupRequired;
+            }
             Ok(Some(manifest)) => {
                 if let Err(e) = core.apply_manifest(manifest) {
                     config_warning = Some(format!("Manifesto local inválido: {e}"));
@@ -327,6 +354,7 @@ impl AppController {
         let mut controller = Self {
             rt: None,
             saved_groups: Vec::new(),
+            closed_groups,
             store,
             signing_key,
             settings,
@@ -344,6 +372,8 @@ impl AppController {
             config_warning,
             local_preview_enabled: false,
             pending_invite_sent: None,
+            join_status: JoinStatus::Connecting,
+            join_started: Instant::now(),
             viewer_publisher: None,
             share_sources: Vec::new(),
             net: None,
@@ -375,6 +405,10 @@ impl AppController {
 
     pub fn logs_dir(&self) -> PathBuf {
         self.store.logs_dir()
+    }
+
+    pub fn take_invite_link(&self) -> Option<String> {
+        crate::links::take(self.store.root())
     }
 
     pub fn now_ms(&self) -> u64 {
@@ -499,6 +533,7 @@ impl AppController {
             Ok(node) => {
                 tracing::info!("Rede QUIC ativa no adaptador VPN");
                 self.net_cmd = Some(node.command_sender());
+                self.sync_closure_contacts();
                 self.rt = Some(rt);
                 self.net = Some(node);
                 self.connect_known_peers();
@@ -533,6 +568,26 @@ impl AppController {
             .as_ref()
             .map(|m| m.body.members.iter().map(|u| u.public_key).collect())
             .unwrap_or_default()
+    }
+
+    fn has_closure_contacts(&self) -> bool {
+        self.closed_groups
+            .iter()
+            .flat_map(|c| &c.contacts)
+            .any(|k| *k != self.core.local_public_key)
+    }
+
+    fn sync_closure_contacts(&self) {
+        if let Some(cmd) = &self.net_cmd {
+            let keys = self
+                .closed_groups
+                .iter()
+                .flat_map(|c| &c.contacts)
+                .copied()
+                .filter(|key| *key != self.core.local_public_key)
+                .collect();
+            let _ = cmd.try_send(NetCommand::ClosureContacts(keys));
+        }
     }
 
     fn sync_network_trust(&self) {
@@ -592,6 +647,70 @@ impl AppController {
             *metrics = MediaMetrics::default();
         }
         self.refresh_saved_groups();
+        if self.has_closure_contacts() {
+            self.restart_network();
+        }
+    }
+
+    pub fn delete_saved(&mut self, id: GroupId, everyone: bool) {
+        let Some(group) = self.saved_groups.iter().find(|m| m.body.group_id == id) else {
+            return;
+        };
+        if self.core.manifest.is_some() || self.pending_invite_sent.is_some() {
+            self.push_toast(
+                "Volte ao início e cancele o pedido pendente antes de apagar.",
+                true,
+            );
+            return;
+        }
+        let result = if everyone {
+            let Ok(proof) = group.close(&self.signing_key, Self::now_unix()) else {
+                self.push_toast("Só o dono pode encerrar este grupo.", true);
+                return;
+            };
+            self.store
+                .record_closure(group, proof, false)
+                .map(|closed| self.closed_groups.push(closed))
+        } else {
+            self.store.delete_saved(group)
+        };
+        self.refresh_saved_groups();
+        match result {
+            Err(err) => self.push_toast(format!("Não foi possível apagar o grupo. {err}"), true),
+            Ok(()) if everyone => {
+                if self.has_closure_contacts() {
+                    self.restart_network();
+                }
+                self.push_toast(
+                    "Grupo encerrado. Os amigos receberão o aviso ao se reconectar.",
+                    false,
+                );
+            }
+            Ok(()) => self.push_toast("Grupo apagado deste PC.", false),
+        }
+    }
+
+    fn receive_closure(&mut self, proof: SignedGroupManifest) {
+        let Some(group) = &self.core.manifest else {
+            return;
+        };
+        if !proof.closes(group) {
+            return;
+        }
+        let name = group.body.group_name.clone();
+        let result = self.store.record_closure(group, proof, true);
+        self.core.manifest = None;
+        if let Ok(closed) = &result {
+            self.closed_groups.push(closed.clone());
+        }
+        self.home();
+        match result {
+            Ok(_) => self.push_toast(format!("O dono encerrou “{name}”."), false),
+            Err(err) => self.push_toast(
+                format!("Grupo encerrado, mas houve uma falha ao salvar. {err}"),
+                true,
+            ),
+        }
     }
 
     fn restore_endpoints(core: &mut CoreState, stored: Option<&StoredPeers>) {
@@ -604,7 +723,7 @@ impl AppController {
         }
     }
 
-    pub fn open_saved(&mut self, index: usize, invite: Option<&InviteToken>) {
+    pub fn open_saved(&mut self, index: usize) {
         let Some(group) = self.saved_groups.get(index) else {
             return;
         };
@@ -622,12 +741,6 @@ impl AppController {
             return;
         }
         Self::restore_endpoints(&mut core, self.stored_peers.as_ref());
-        if let Some(invite) = invite
-            && let Some(owner) = core.peers.get_mut(&invite.owner_id)
-        {
-            owner.endpoint = Some(invite.bootstrap_addr);
-            owner.tcp_port = invite.tcp_fallback_port;
-        }
         self.pending_invite_sent = None;
         self.core = core;
         self.saved_groups.clear();
@@ -667,35 +780,34 @@ impl AppController {
             .unwrap_or(self.settings.tcp_fallback_port)
     }
 
-    pub fn generate_invite_string(&self) -> Result<String, String> {
+    pub fn invite(&self) -> Result<InviteToken, String> {
         let manifest = self.core.manifest.as_ref().ok_or("Nenhum grupo ativo")?;
-        let ip = self
-            .active_adapter
-            .as_ref()
-            .map(|a| a.ipv4)
-            .ok_or("Selecione um adaptador VPN antes de gerar o convite")?;
-        let quic_port = self
+        let node = self
             .net
             .as_ref()
-            .map(|n| n.quic_addr.port())
-            .unwrap_or(self.settings.quic_port);
-        let token = InviteToken {
+            .ok_or("Conecte o Sincro à VPN para convidar.")?;
+        let (bootstrap_addr, tcp_fallback_port) = if self.core.is_owner() {
+            (node.quic_addr, self.tcp_listen_port())
+        } else {
+            self.core
+                .peers
+                .get(&manifest.body.owner_id)
+                .filter(|p| p.status == PeerStatus::Online)
+                .and_then(|p| p.endpoint.map(|ep| (ep, p.tcp_port)))
+                .ok_or("O dono precisa abrir este grupo para receber pedidos.")?
+        };
+        Ok(InviteToken {
             version: PROTOCOL_MAJOR,
             group_id: manifest.body.group_id,
             group_name: manifest.body.group_name.clone(),
             owner_id: manifest.body.owner_id,
             owner_public_key: manifest.body.owner_public_key,
-            bootstrap_addr: SocketAddr::new(IpAddr::V4(ip), quic_port),
-            tcp_fallback_port: self.tcp_listen_port(),
-        };
-        token.encode_string().map_err(|e| e.to_string())
+            bootstrap_addr,
+            tcp_fallback_port,
+        })
     }
 
     pub fn join_with_invite(&mut self, invite_str: &str, nickname: &str) {
-        self.settings.nickname = nickname.trim().to_string();
-        self.core.local_nickname = self.settings.nickname.clone();
-        let _ = self.store.save_settings(&self.settings);
-
         let token = match InviteToken::decode_string(invite_str) {
             Ok(t) => t,
             Err(e) => {
@@ -703,37 +815,62 @@ impl AppController {
                 return;
             }
         };
-        if let Some(index) = self.saved_groups.iter().position(|m| {
-            m.body.group_id == token.group_id && m.body.owner_public_key == token.owner_public_key
+        if self.closed_groups.iter().any(|c| {
+            c.proof.body.group_id == token.group_id
+                && c.proof.body.owner_public_key == token.owner_public_key
         }) {
-            self.open_saved(index, Some(&token));
+            self.push_toast("O dono já encerrou este grupo.", true);
             return;
         }
-        if self.net.is_none() {
-            self.restart_network();
+        if token.owner_id == self.core.local_peer_id {
+            if let Some(index) = self.saved_groups.iter().position(|m| {
+                m.body.group_id == token.group_id && m.body.owner_id == token.owner_id
+            }) {
+                self.open_saved(index);
+            } else {
+                self.push_toast("Este convite é seu. Abra o grupo que você criou.", true);
+            }
+            return;
         }
-        let Some(cmd) = &self.net_cmd else {
-            self.push_toast(
-                "Selecione um adaptador VPN ativo antes de entrar no grupo.",
-                true,
-            );
+        let Ok(nickname) = sincro_protocol::validate_name(nickname) else {
+            self.push_toast("Use um apelido de 1 a 48 caracteres.", true);
             return;
         };
-        self.pending_invite_sent = Some(token.clone());
+        if self.core.manifest.is_some() {
+            self.home();
+            if self.core.manifest.is_some() {
+                return;
+            }
+        }
+        self.settings.nickname = nickname.clone();
+        self.core.local_nickname = nickname;
+        let _ = self.store.save_settings(&self.settings);
+        self.pending_invite_sent = Some(token);
+        self.retry_join();
+    }
+
+    pub fn retry_join(&mut self) {
+        self.restart_network();
+        let Some(token) = &self.pending_invite_sent else {
+            return;
+        };
+        self.join_started = Instant::now();
+        self.join_status = JoinStatus::Connecting;
+        let Some(cmd) = &self.net_cmd else {
+            self.join_status = JoinStatus::Failed;
+            return;
+        };
         let tcp_addr = SocketAddr::new(token.bootstrap_addr.ip(), token.tcp_fallback_port);
-        let _ = cmd.try_send(NetCommand::ConnectPeer {
-            addr: token.bootstrap_addr,
-            expected_key: Some(token.owner_public_key),
-            tcp_fallback: Some(tcp_addr),
-        });
-        self.push_toast(
-            format!(
-                "Conectando ao proprietário de '{}' ({}) para aprovação...",
-                token.group_name,
-                token.owner_id.fingerprint()
-            ),
-            false,
-        );
+        if cmd
+            .try_send(NetCommand::ConnectPeer {
+                addr: token.bootstrap_addr,
+                expected_key: Some(token.owner_public_key),
+                tcp_fallback: Some(tcp_addr),
+            })
+            .is_err()
+        {
+            self.join_status = JoinStatus::Failed;
+        }
     }
 
     pub fn connect_manual_ip(&mut self, ip_text: &str) {
@@ -828,7 +965,10 @@ impl AppController {
                     false,
                 );
             }
-            Err(e) => self.push_toast(format!("Erro ao aprovar membro: {e}"), true),
+            Err(e) => {
+                self.reject_applicant(peer_id);
+                self.push_toast(format!("Erro ao aprovar membro: {e}"), true);
+            }
         }
     }
 
@@ -1406,6 +1546,12 @@ impl AppController {
 
     /// Called on every UI frame (non-blocking) to drain network events and run periodic timers.
     pub fn poll(&mut self) {
+        if self.pending_invite_sent.is_some()
+            && matches!(self.join_status, JoinStatus::Connecting | JoinStatus::Sent)
+            && self.join_started.elapsed() > Duration::from_secs(15)
+        {
+            self.join_status = JoinStatus::Failed;
+        }
         // Expire old toasts.
         self.toasts
             .retain(|t| t.created_at.elapsed() < Duration::from_secs(7));
@@ -1563,6 +1709,7 @@ impl AppController {
                 if let Some(invite) = &self.pending_invite_sent
                     && invite.owner_public_key == public_key
                 {
+                    self.join_status = JoinStatus::Sent;
                     self.send_control(
                         peer_id,
                         ControlMessage::MemberInvite {
@@ -1600,6 +1747,14 @@ impl AppController {
                 }
             }
             NetEvent::PeerDisconnected { peer_id, reason } => {
+                self.core.pending_applicants.remove(&peer_id);
+                if self
+                    .pending_invite_sent
+                    .as_ref()
+                    .is_some_and(|i| i.owner_id == peer_id)
+                {
+                    self.join_status = JoinStatus::Failed;
+                }
                 self.opus_peers.remove(&peer_id);
                 self.core.set_peer_room(peer_id, None, self.now_ms());
                 if let Some(peer) = self.core.peers.get_mut(&peer_id) {
@@ -1619,9 +1774,16 @@ impl AppController {
                 from,
                 from_public_key,
                 remote_ip,
+                protocol_minor,
                 message,
             } => {
-                self.handle_control_message(from, from_public_key, remote_ip, message);
+                self.handle_control_message(
+                    from,
+                    from_public_key,
+                    remote_ip,
+                    protocol_minor,
+                    message,
+                );
             }
             NetEvent::VideoFrameReceived {
                 from,
@@ -1694,6 +1856,10 @@ impl AppController {
                 }
             }
             NetEvent::Error(msg) => {
+                if self.pending_invite_sent.is_some() && self.join_status == JoinStatus::Connecting
+                {
+                    self.join_status = JoinStatus::Failed;
+                }
                 self.push_toast(msg, true);
             }
         }
@@ -1704,9 +1870,24 @@ impl AppController {
         from: PeerId,
         from_pubkey: [u8; 32],
         remote_ip: IpAddr,
+        frame_minor: u16,
         message: ControlMessage,
     ) {
-        // Unapproved peers may ONLY send MemberInvite or receive MemberApproved.
+        if let ControlMessage::Hello { group_id, .. }
+        | ControlMessage::MemberInvite { group_id, .. } = &message
+            && let Some(closed) = self
+                .closed_groups
+                .iter()
+                .find(|c| c.proof.body.group_id == *group_id && c.contacts.contains(&from_pubkey))
+        {
+            self.send_control(
+                from,
+                ControlMessage::GroupManifest {
+                    manifest: closed.proof.clone(),
+                },
+            );
+            return;
+        }
         let is_approved = self
             .core
             .manifest
@@ -1714,6 +1895,52 @@ impl AppController {
             .is_some_and(|m| m.is_member_approved(from));
 
         match message {
+            ControlMessage::InviteReceived { group_id } => {
+                if self
+                    .pending_invite_sent
+                    .as_ref()
+                    .is_some_and(|i| i.owner_public_key == from_pubkey && i.group_id == group_id)
+                {
+                    self.join_status = JoinStatus::Received;
+                }
+                return;
+            }
+            ControlMessage::GroupManifest { manifest } if manifest.is_closed() => {
+                if is_approved {
+                    self.receive_closure(manifest);
+                } else if self.pending_invite_sent.as_ref().is_some_and(|i| {
+                    i.owner_public_key == from_pubkey && i.group_id == manifest.body.group_id
+                }) && manifest.body.owner_public_key == from_pubkey
+                    && manifest.verify().is_ok()
+                {
+                    if let Some(group) = self.saved_groups.iter().find(|g| manifest.closes(g)) {
+                        match self.store.record_closure(group, manifest, false) {
+                            Ok(closed) => self.closed_groups.push(closed),
+                            Err(err) => {
+                                self.push_toast(err.to_string(), true);
+                                return;
+                            }
+                        }
+                    }
+                    self.home();
+                    self.push_toast("O dono encerrou este grupo.", true);
+                }
+                return;
+            }
+            ControlMessage::Error { code, .. }
+                if self
+                    .pending_invite_sent
+                    .as_ref()
+                    .is_some_and(|i| i.owner_public_key == from_pubkey) =>
+            {
+                self.join_status = JoinStatus::Failed;
+                self.push_toast(if code == "GROUP" {
+                    "O dono está em outro grupo. Peça para abrir o grupo do convite e tente de novo."
+                } else {
+                    "O dono não conseguiu receber o pedido."
+                }, true);
+                return;
+            }
             ControlMessage::MemberInvite {
                 group_id,
                 applicant_peer_id,
@@ -1724,6 +1951,24 @@ impl AppController {
                     return;
                 }
                 if self.core.group_id() != Some(group_id) || !self.core.is_owner() {
+                    self.send_control(
+                        from,
+                        ControlMessage::Error {
+                            code: "GROUP".into(),
+                            message: "Peça ao dono para abrir o grupo deste convite.".into(),
+                        },
+                    );
+                    return;
+                }
+                if let Some(manifest) = &self.core.manifest
+                    && manifest.member_public_key(from) == Some(from_pubkey)
+                {
+                    self.send_control(
+                        from,
+                        ControlMessage::MemberApproved {
+                            manifest: manifest.clone(),
+                        },
+                    );
                     return;
                 }
                 if self
@@ -1731,6 +1976,9 @@ impl AppController {
                     .record_applicant(from, from_pubkey, nickname.clone(), self.now_ms())
                     .is_ok()
                 {
+                    if frame_minor >= sincro_protocol::INVITE_RECEIPT_MINOR {
+                        self.send_control(from, ControlMessage::InviteReceived { group_id });
+                    }
                     self.push_toast(
                         format!(
                             "Novo pedido de entrada de '{}' ({}). Confira o fingerprint para aprovar.",
@@ -1750,9 +1998,31 @@ impl AppController {
                     && manifest.body.group_id == invite.group_id
                     && manifest.body.owner_public_key == invite.owner_public_key
                 {
+                    if let Some(existing) = self
+                        .saved_groups
+                        .iter()
+                        .find(|g| g.body.group_id == invite.group_id)
+                        && (existing.body.owner_public_key != invite.owner_public_key
+                            || manifest.body.revision < existing.body.revision)
+                    {
+                        self.join_status = JoinStatus::Failed;
+                        self.push_toast(
+                            "O convite não corresponde à versão salva deste grupo.",
+                            true,
+                        );
+                        return;
+                    }
                     match self.core.apply_manifest(manifest.clone()) {
                         Ok(_) => {
-                            let _ = self.store.save_group(&manifest);
+                            let saved = self.store.save_group(&manifest);
+                            if saved.is_ok()
+                                && let Some(existing) = self
+                                    .saved_groups
+                                    .iter()
+                                    .find(|g| g.body.group_id == invite.group_id)
+                            {
+                                let _ = self.store.delete_saved(existing);
+                            }
                             self.remember_peer_endpoint(
                                 from,
                                 SocketAddr::new(remote_ip, invite.bootstrap_addr.port()),
@@ -1761,6 +2031,9 @@ impl AppController {
                             self.saved_groups.clear();
                             self.pending_invite_sent = None;
                             self.sync_network_trust();
+                            if let Err(e) = saved {
+                                self.push_toast(format!("Falha ao guardar o grupo. {e}"), true);
+                            }
                             self.push_toast(
                                 format!(
                                     "Aprovado no grupo '{}'! Salas sincronizadas.",
@@ -2203,6 +2476,7 @@ impl AppController {
             | ControlMessage::StreamConfig { .. }
             | ControlMessage::ReceiverReport { .. }
             | ControlMessage::MemberInvite { .. }
+            | ControlMessage::InviteReceived { .. }
             | ControlMessage::MemberApproved { .. } => {}
         }
     }
@@ -2395,12 +2669,209 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "inicializa a verificação de atualização do aplicativo"]
+    fn group_buttons_at_minimum_window_size() {
+        use eframe::App;
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let mut ctrl = local_app(dir.clone());
+        ctrl.create_group("Teste", "Ana");
+        ctrl.home();
+        let local = ctrl.core.local_peer_id;
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = crate::ui::SincroApp::new(&cc, ctrl);
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut draw = |events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(760., 500.),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.update(ctx, &mut frame),
+            )
+        };
+        let mut click = |label: &str| {
+            draw(vec![]);
+            let tree = draw(vec![]).platform_output.accesskit_update.unwrap();
+            let rect = tree
+                .nodes
+                .iter()
+                .find(|(_, n)| n.label() == Some(label))
+                .unwrap_or_else(|| {
+                    panic!(
+                        "Faltou {label}. {:?}",
+                        tree.nodes
+                            .iter()
+                            .filter_map(|(_, n)| n.label())
+                            .collect::<Vec<_>>()
+                    )
+                })
+                .1
+                .bounds()
+                .unwrap();
+            assert!(
+                rect.x0 >= 0. && rect.x1 <= 760. && rect.y1 <= 500.,
+                "{label} {rect:?}"
+            );
+            let pos = egui::pos2(
+                (rect.x0 + rect.x1) as f32 / 2.,
+                (rect.y0 + rect.y1) as f32 / 2.,
+            );
+            draw(vec![egui::Event::PointerMoved(pos)]);
+            let press = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            draw(vec![press(true)]);
+            draw(vec![press(false)])
+        };
+        click("Apagar “Teste” · Só você");
+        click("Cancelar");
+        click("Teste");
+        click("Convidar amigos");
+        for (label, prefix) in [
+            ("Copiar link", InviteToken::LINK_PREFIX),
+            ("Copiar código", "SINCRO1:"),
+        ] {
+            let output = click(label);
+            assert!(output.platform_output.commands.iter().any(|c| matches!(c, egui::OutputCommand::CopyText(s) if s.starts_with(prefix) && InviteToken::decode_string(s).is_ok())));
+        }
+        click("Fechar");
+        click("Início: encerra a transmissão e volta aos seus grupos");
+        click("Apagar “Teste” · Só você");
+        click("Apagar deste PC");
+        let store = DataStore::new(dir.clone()).unwrap();
+        assert!(store.saved_groups(local).unwrap().is_empty());
+        assert!(store.load_group().unwrap().is_none());
+        drop(app);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn local_delete_only_removes_the_confirmed_copy() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let mut app = local_app(dir.clone());
+        app.active_adapter = None;
+        app.create_group("Amigos", "Ana");
+        let first = app.core.group_id().unwrap();
+        app.home();
+        app.create_group("Amigos", "Ana");
+        let second = app.core.group_id().unwrap();
+        app.delete_saved(first, false);
+        assert_eq!(app.core.group_id(), Some(second));
+        app.home();
+        assert_eq!(app.saved_groups.len(), 2);
+        app.delete_saved(first, false);
+        let app = local_app(dir.clone());
+        assert_eq!(app.saved_groups.len(), 1);
+        assert_eq!(app.saved_groups[0].body.group_id, second);
+        assert!(app.closed_groups.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn wrong_group_never_confirms_receipt_and_retry_reaches_owner() {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let mut owner = local_app(root.join("owner"));
+        let mut guest = local_app(root.join("guest"));
+        owner.create_group("Primeiro", "Ana");
+        let token = owner.invite().unwrap();
+        owner.home();
+        owner.settings.quic_port = token.bootstrap_addr.port();
+        owner.create_group("Segundo", "Ana");
+        guest.join_with_invite(&token.link().unwrap(), "Bia");
+        for expected in [JoinStatus::Failed, JoinStatus::Received] {
+            let start = Instant::now();
+            while guest.join_status != expected {
+                assert!(start.elapsed() < Duration::from_secs(4));
+                owner.poll();
+                guest.poll();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if expected == JoinStatus::Failed {
+                assert!(owner.core.pending_applicants.is_empty());
+                owner.home();
+                owner.open_saved(0);
+                guest.retry_join();
+            }
+        }
+        assert!(
+            owner
+                .core
+                .pending_applicants
+                .contains_key(&guest.core.local_peer_id)
+        );
+        assert!(guest.core.manifest.is_none());
+        owner.shutdown();
+        guest.shutdown();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn closure_requires_owner_and_reaches_a_returning_member() {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let mut owner = local_app(root.join("owner"));
+        let mut guest = local_app(root.join("guest"));
+        owner.create_group("Teste", "Ana");
+        let invite = owner.invite().unwrap();
+        let id = invite.group_id;
+        let b = guest.core.local_peer_id;
+        guest.join_with_invite(&invite.link().unwrap(), "Bia");
+        exchange_until(&mut owner, &mut guest, |o, _| {
+            o.pending_applicants.contains_key(&b)
+        });
+        owner.approve_applicant(b);
+        exchange_until(&mut owner, &mut guest, |o, g| {
+            g.group_id() == Some(id) && o.peers[&b].status == PeerStatus::Online
+        });
+        let group = guest.core.manifest.clone().unwrap();
+        assert!(group.close(&guest.signing_key, 1).is_err());
+        let mut forged = group.close(&owner.signing_key, 1).unwrap();
+        forged.signature[0] ^= 1;
+        guest.receive_closure(forged);
+        assert_eq!(guest.core.group_id(), Some(id));
+        guest.home();
+        guest.delete_saved(id, true);
+        assert_eq!(guest.saved_groups.len(), 1);
+        guest.shutdown();
+        owner.home();
+        owner.settings.quic_port = invite.bootstrap_addr.port();
+        owner.delete_saved(id, true);
+        assert!(owner.saved_groups.is_empty());
+        owner.shutdown();
+
+        let mut owner = local_app(root.join("owner"));
+        owner.settings.quic_port = invite.bootstrap_addr.port();
+        owner.restart_network();
+        let mut guest = local_app(root.join("guest"));
+        guest.open_saved(0);
+        assert_eq!(guest.core.group_id(), Some(id));
+        exchange_until(&mut owner, &mut guest, |_, g| g.manifest.is_none());
+        assert!(guest.saved_groups.is_empty());
+        assert!(guest.store.load_group().unwrap().is_none());
+        guest.shutdown();
+        owner.shutdown();
+        let mut guest = local_app(root.join("guest"));
+        guest.join_with_invite(&invite.link().unwrap(), "Bia");
+        assert!(guest.pending_invite_sent.is_none());
+        assert_eq!(guest.closed_groups.len(), 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn invite_then_reopen_without_udp_discovery() {
         let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
         let mut owner = local_app(root.join("owner"));
         let mut guest = local_app(root.join("guest"));
         owner.create_group("Amigos", "Ana");
-        let invite = owner.generate_invite_string().unwrap();
+        let invite = owner.invite().unwrap().link().unwrap();
         let a = owner.core.local_peer_id;
         let b = guest.core.local_peer_id;
         guest.join_with_invite(&invite, "Bia");
@@ -2408,6 +2879,12 @@ mod tests {
             o.pending_applicants.contains_key(&b)
         });
         assert!(owner.store.load_peers().unwrap().peers.is_empty());
+        let start = Instant::now();
+        while guest.join_status != JoinStatus::Received {
+            assert!(start.elapsed() < Duration::from_secs(3));
+            guest.poll();
+            std::thread::sleep(Duration::from_millis(5));
+        }
         owner.approve_applicant(b);
         let online = |o: &CoreState, g: &CoreState| {
             o.peers
@@ -2418,6 +2895,7 @@ mod tests {
                     .is_some_and(|p| p.status == PeerStatus::Online)
         };
         exchange_until(&mut owner, &mut guest, online);
+        assert_eq!(guest.invite().unwrap(), owner.invite().unwrap());
         let owner_addr = owner.net.as_ref().unwrap().quic_addr;
         let guest_addr = guest.net.as_ref().unwrap().quic_addr;
         let owner_tcp = owner.net.as_ref().unwrap().tcp_addr.unwrap().port();
@@ -2446,8 +2924,8 @@ mod tests {
         guest.home();
         owner.home();
         owner.settings.quic_port = 0;
-        owner.open_saved(0, None);
-        guest.join_with_invite(&owner.generate_invite_string().unwrap(), "Bia");
+        owner.open_saved(0);
+        guest.join_with_invite(&owner.invite().unwrap().encode_string().unwrap(), "Bia");
         exchange_until(&mut owner, &mut guest, online);
         assert_eq!(
             guest.core.peers[&a].endpoint,

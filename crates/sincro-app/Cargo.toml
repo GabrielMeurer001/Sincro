@@ -32,3 +32,6 @@ uuid.workspace = true
 
 [build-dependencies]
 tauri-winres = "0.3.7"
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.56"

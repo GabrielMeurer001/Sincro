@@ -1,4 +1,4 @@
-use crate::runtime::AppController;
+use crate::runtime::{AppController, JoinStatus};
 use crate::style::{
     self, Dialog, Face, Icon, Lead, Look, Reply, button, check, field, heading, icon_button, info,
     menu_item, muted, option, row, strong, tabs,
@@ -53,6 +53,8 @@ pub struct SincroApp {
     onboarding_group_name: String,
     onboarding_invite_text: String,
     entry: Option<Entry>,
+    last_link_check: Option<std::time::Instant>,
+    delete_group: Option<(sincro_protocol::GroupId, bool)>,
 
     /// Ajustes como estavam ao abrir a janela, para desfazer no "Cancelar".
     settings_before: Option<AppSettings>,
@@ -96,6 +98,8 @@ impl SincroApp {
             onboarding_group_name: String::new(),
             onboarding_invite_text: String::new(),
             entry: None,
+            last_link_check: None,
+            delete_group: None,
             logo: style::load_png(
                 &cc.egui_ctx,
                 "logo",
@@ -144,6 +148,10 @@ impl SincroApp {
 
     fn go_home(&mut self) {
         self.ctrl.home();
+        self.reset_group_ui();
+    }
+
+    fn reset_group_ui(&mut self) {
         self.video_view.clear();
         self.show_invite_modal = false;
         self.show_share_modal = false;
@@ -265,7 +273,7 @@ impl SincroApp {
                     .auto_shrink([false, false])
                     .show(ui, |ui| self.onboarding_content(ui));
             });
-        self.entry_dialog(ctx);
+        self.delete_group_dialog(ctx);
     }
 
     fn onboarding_content(&mut self, ui: &mut egui::Ui) {
@@ -286,21 +294,34 @@ impl SincroApp {
         self.config_warning(ui);
         if let Some(invite) = &self.ctrl.pending_invite_sent {
             let group = invite.group_name.clone();
+            let status = self.ctrl.join_status;
             info(ui, style::LILAC, |ui| {
-                ui.horizontal(|ui| {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if button(ui, Look::Soft, None, "Cancelar pedido", 40.).clicked() {
-                            self.ctrl.home();
-                        }
-                        ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                            let title = strong(format!("Pedido enviado para {group}"), 16.);
-                            ui.add(Label::new(title).truncate());
-                            ui.label(muted("Falta quem convidou você aprovar.", 14.5));
-                        });
-                    })
+                ui.add(Label::new(strong(&group, 17.)).truncate());
+                ui.label(muted(match status {
+                    JoinStatus::Connecting => "Conectando ao PC do dono…",
+                    JoinStatus::Sent => "Pedido enviado. Aguardando confirmação de recebimento…",
+                    JoinStatus::Received => "O dono recebeu o pedido. Aguarde a aprovação.",
+                    JoinStatus::Failed => "Sem confirmação. Peça ao dono para abrir este grupo. Confiram a rede do Radmin e a permissão do Sincro no firewall.",
+                }, 15.));
+                ui.horizontal_wrapped(|ui| {
+                    if status == JoinStatus::Failed
+                        && button(
+                            ui,
+                            Look::Fill(style::MINT),
+                            Some(Icon::Refresh),
+                            "Tentar de novo",
+                            40.,
+                        )
+                        .clicked()
+                    {
+                        self.ctrl.retry_join();
+                    }
+                    if button(ui, Look::Soft, None, "Cancelar pedido", 40.).clicked() {
+                        self.ctrl.home();
+                    }
                 });
             });
-            ui.add_space(20.);
+            return;
         }
         ui.spacing_mut().item_spacing = vec2(28., 12.);
         if ui.available_width() < 560. {
@@ -324,9 +345,19 @@ impl SincroApp {
                 1 => "Só você".to_owned(),
                 count => format!("{count} membros"),
             };
-            if style::line(ui, Lead::Face(face), &group.body.group_name, &members).clicked() {
-                selected = Some(idx);
-            }
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.;
+                ui.allocate_ui(vec2(ui.available_width() - 48., 88.), |ui| {
+                    if style::line(ui, Lead::Face(face), &group.body.group_name, &members).clicked()
+                    {
+                        selected = Some(idx);
+                    }
+                });
+                let hint = format!("Apagar “{}” · {members}", group.body.group_name);
+                if icon_button(ui, Look::Ghost, Icon::Trash, &hint, 40.).clicked() {
+                    self.delete_group = Some((group.body.group_id, false));
+                }
+            });
         }
         if self.ctrl.saved_groups.is_empty() {
             Frame::NONE
@@ -340,7 +371,55 @@ impl SincroApp {
                 });
         }
         if let Some(idx) = selected {
-            self.ctrl.open_saved(idx, None);
+            self.ctrl.open_saved(idx);
+        }
+    }
+
+    fn delete_group_dialog(&mut self, ctx: &egui::Context) {
+        let Some((id, mut everyone)) = self.delete_group else {
+            return;
+        };
+        let Some((idx, group)) = self
+            .ctrl
+            .saved_groups
+            .iter()
+            .enumerate()
+            .find(|(_, g)| g.body.group_id == id)
+        else {
+            self.delete_group = None;
+            return;
+        };
+        let owner = group.body.owner_id == self.ctrl.core.local_peer_id;
+        let confirmed_scope = everyone;
+        let reply = Dialog {
+            id: "apagar_grupo",
+            title: if everyone { "Encerrar para todos?" } else { "Apagar deste PC?" },
+            detail: "Confira o grupo antes de confirmar.",
+            color: style::DANGER,
+            faces: &[Face::nth(idx)],
+            cancel: "Cancelar",
+            action: Some((if everyone { "Encerrar para todos" } else { "Apagar deste PC" }, true)),
+        }.show(ctx, |ui| {
+            ui.spacing_mut().item_spacing.y = 10.;
+            ui.label(strong(&group.body.group_name, 20.));
+            let names = group.body.members.iter().map(|m| m.nickname.as_str()).collect::<Vec<_>>().join(", ");
+            ui.label(muted(names, 15.));
+            ui.label(muted(format!("ID do grupo · {id}"), 13.));
+            if owner {
+                check(ui, &mut everyone, "Encerrar o grupo para todos os membros");
+            }
+            let warning = if everyone {
+                "Esta ação é definitiva. O grupo sairá dos outros PCs quando se reconectarem pela VPN. Mantenha o Sincro aberto para entregar o aviso."
+            } else if owner {
+                "Os outros PCs mantêm suas cópias. Você perderá a administração deste grupo neste PC."
+            } else {
+                "Seus amigos mantêm o grupo. Para voltar, use um convite do dono."
+            };
+            ui.label(muted(warning, 15.).color(style::WARN));
+        });
+        self.delete_group = (reply == Reply::Stay).then_some((id, everyone));
+        if reply == Reply::Confirm && confirmed_scope == everyone {
+            self.ctrl.delete_saved(id, everyone);
         }
     }
 
@@ -351,7 +430,7 @@ impl SincroApp {
             self.entry = Some(Entry::Create);
         }
         let join = Lead::Tile(Icon::Ticket, style::LILAC);
-        if style::line(ui, join, "Entrar com convite", "Cole o código que recebeu.").clicked() {
+        if style::line(ui, join, "Entrar com convite", "Cole o link ou o código.").clicked() {
             self.entry = Some(Entry::Join);
         }
     }
@@ -360,7 +439,7 @@ impl SincroApp {
         let Some(entry) = self.entry else {
             return;
         };
-        let has_nick = !self.onboarding_nick.trim().is_empty();
+        let has_nick = sincro_protocol::validate_name(&self.onboarding_nick).is_ok();
         let reply = if entry == Entry::Create {
             let ready = has_nick && !self.onboarding_group_name.trim().is_empty();
             Dialog {
@@ -400,17 +479,25 @@ impl SincroApp {
             Dialog {
                 id: "entrar",
                 title: "Entrar com convite",
-                detail: "Cole o código que seu amigo mandou.",
+                detail: if self.ctrl.core.manifest.is_some() {
+                    "Entrar encerra a sessão atual e guarda seu grupo."
+                } else {
+                    "Confira o grupo e o dono antes de entrar."
+                },
                 color: style::LILAC,
                 faces: &[Face::Ghost],
                 cancel: "Cancelar",
-                action: Some(("Pedir para entrar", has_nick && invite.is_some())),
+                action: Some(("Entrar no grupo", has_nick && invite.is_some())),
             }
             .show(ctx, |ui| {
-                row(ui, "Código do convite", "", |ui| {
-                    style::code_field(ui, &mut self.onboarding_invite_text, 3);
+                row(ui, "Link ou código", "", |ui| {
+                    style::first_field(
+                        ui,
+                        &mut self.onboarding_invite_text,
+                        "Cole aqui com Ctrl + V",
+                    );
                     if !empty && invite.is_none() {
-                        let text = "Este código está incompleto ou não é um convite do Sincro.";
+                        let text = "Convite inválido ou incompleto. Copie o link inteiro.";
                         ui.label(muted(text, 14.).color(style::DANGER));
                     }
                 });
@@ -418,7 +505,7 @@ impl SincroApp {
                     row(ui, "Convite de", "", |ui| {
                         info(ui, style::MINT, |ui| {
                             ui.add(Label::new(strong(&invite.group_name, 15.5)).truncate());
-                            ui.label(muted("Confira este código com quem convidou:", 14.));
+                            ui.label(muted("Identificação do dono", 14.));
                             let code = RichText::new(invite.owner_id.fingerprint());
                             ui.label(code.monospace().size(13.).color(style::WARN));
                             let address = format!("Endereço na VPN: {}", invite.bootstrap_addr);
@@ -429,7 +516,7 @@ impl SincroApp {
                 row(ui, "Seu apelido", "", |ui| {
                     ui.add(field(&mut self.onboarding_nick, "Ex.: Gabriel"));
                 });
-                row(ui, "Seu código", "", |ui| {
+                row(ui, "Seu ID", "", |ui| {
                     ui.add_space(3.);
                     let code = RichText::new(self.ctrl.core.local_peer_id.fingerprint());
                     ui.label(code.monospace().size(13.).color(style::WARN));
@@ -444,6 +531,9 @@ impl SincroApp {
                 let group = self.onboarding_group_name.clone();
                 let nick = self.onboarding_nick.clone();
                 self.ctrl.create_group(&group, &nick);
+                if self.ctrl.core.manifest.is_some() {
+                    self.entry = None;
+                }
             }
             Reply::Confirm => {
                 let invite = self.onboarding_invite_text.trim().to_string();
@@ -451,9 +541,6 @@ impl SincroApp {
                 self.ctrl.join_with_invite(&invite, &nick);
                 self.entry = None;
             }
-        }
-        if self.ctrl.core.manifest.is_some() {
-            self.entry = None;
         }
     }
 
@@ -474,6 +561,18 @@ impl SincroApp {
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 4.;
                         self.applicants(ui);
+                        if button(
+                            ui,
+                            Look::Fill(style::LILAC),
+                            Some(Icon::Users),
+                            "Convidar amigos",
+                            44.,
+                        )
+                        .clicked()
+                        {
+                            self.show_invite_modal = true;
+                        }
+                        ui.add_space(12.);
                         self.rooms(ui);
                         ui.add_space(18.);
                         self.friends(ui);
@@ -1366,30 +1465,76 @@ impl SincroApp {
     }
 
     fn invite_dialog(&mut self, ctx: &egui::Context) {
-        let invite = self.ctrl.generate_invite_string();
+        let invite = self.ctrl.invite();
         let reply = Dialog {
             id: "membros",
             title: "Convite e membros",
-            detail: "Mande o código para quem você quer no grupo.",
+            detail: "Compartilhe o convite em uma conversa privada.",
             color: style::LILAC,
             faces: &[Face::Ghost],
             cancel: "Fechar",
-            action: Some(("Copiar convite", invite.is_ok())),
+            action: None,
         }
         .show(ctx, |ui| {
-            row(ui, "Código do convite", "", |ui| match &invite {
-                Ok(code) => {
-                    info(ui, style::SURFACE, |ui| {
-                        ui.label(RichText::new(code).monospace().size(12.5));
+            match invite {
+                Ok(token) => {
+                    info(ui, style::LILAC, |ui| {
+                        ui.label(strong(&token.group_name, 19.));
+                        ui.label(muted(
+                            "O dono precisa estar neste grupo para aprovar novos pedidos.",
+                            14.,
+                        ));
+                        ui.add_space(8.);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 10.;
+                            let link = button(
+                                ui,
+                                Look::Fill(style::LILAC),
+                                Some(Icon::Copy),
+                                "Copiar link",
+                                44.,
+                            )
+                            .clicked();
+                            let code =
+                                button(ui, Look::Soft, Some(Icon::Ticket), "Copiar código", 44.)
+                                    .clicked();
+                            if link || code {
+                                let value = if link {
+                                    token.link()
+                                } else {
+                                    token.encode_string()
+                                };
+                                match value {
+                                    Ok(value) => {
+                                        ctx.copy_text(value);
+                                        self.ctrl.push_toast(
+                                            if link {
+                                                "Link copiado."
+                                            } else {
+                                                "Código copiado."
+                                            },
+                                            false,
+                                        );
+                                    }
+                                    Err(err) => self.ctrl.push_toast(err.to_string(), true),
+                                }
+                            }
+                        });
+                        ui.add_space(6.);
+                        ui.label(muted(
+                            "Seu amigo pode colar qualquer um dos dois em Entrar com convite.",
+                            14.,
+                        ));
                     });
-                    let text = "Não leva a senha do Radmin nem sua chave privada.";
-                    ui.label(muted(text, 14.));
                 }
                 Err(e) => {
-                    ui.add_space(8.);
                     ui.label(muted(e, 14.5).color(style::WARN));
                 }
-            });
+            }
+            ui.add_space(14.);
+            if !self.ctrl.core.pending_applicants.is_empty() {
+                row(ui, "Pedidos", "", |ui| self.applicants(ui));
+            }
             let (owner, members) = self
                 .ctrl
                 .core
@@ -1403,15 +1548,8 @@ impl SincroApp {
                 }
             });
         });
-        match reply {
-            Reply::Stay => {}
-            Reply::Close => self.show_invite_modal = false,
-            Reply::Confirm => {
-                if let Ok(code) = invite {
-                    ctx.copy_text(code);
-                    self.ctrl.push_toast("Convite copiado!", false);
-                }
-            }
+        if reply != Reply::Stay {
+            self.show_invite_modal = false;
         }
     }
 
@@ -1509,6 +1647,31 @@ impl SincroApp {
     fn profile_settings(&mut self, ui: &mut egui::Ui) {
         row(ui, "Apelido", "", |ui| {
             ui.add(field(&mut self.ctrl.settings.nickname, "Ex.: Gabriel"));
+        });
+        #[cfg(windows)]
+        row(ui, "Convites", "", |ui| {
+            if button(
+                ui,
+                Look::Soft,
+                Some(Icon::Ticket),
+                "Ativar links no Windows",
+                40.,
+            )
+            .clicked()
+            {
+                match crate::links::register() {
+                    Ok(()) => self
+                        .ctrl
+                        .push_toast("Links do Sincro ativados nesta conta do Windows.", false),
+                    Err(e) => self
+                        .ctrl
+                        .push_toast(format!("Não foi possível ativar links. {e}"), true),
+                }
+            }
+            ui.label(muted(
+                "Associa sincro:// a este aplicativo agora. Você decide se entra em cada grupo.",
+                14.,
+            ));
         });
         row(ui, "Qualidade padrão", "", |ui| {
             quality(ui, &mut self.ctrl.settings.default_preset);
@@ -1843,7 +2006,34 @@ fn quality(ui: &mut egui::Ui, value: &mut VideoPreset) {
 
 impl eframe::App for SincroApp {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        let in_group = self.ctrl.core.manifest.is_some();
         self.ctrl.poll();
+        if in_group && self.ctrl.core.manifest.is_none() {
+            self.reset_group_ui();
+        }
+        if self
+            .last_link_check
+            .is_none_or(|t| t.elapsed() >= Duration::from_millis(500))
+            && self.entry.is_none()
+            && self.delete_group.is_none()
+            && self.settings_before.is_none()
+            && !self.show_share_modal
+            && !self.show_invite_modal
+            && self.new_room.is_none()
+            && self.rename_room_target.is_none()
+            && self.ctrl.pending_invite_sent.is_none()
+            && !self.video_active()
+            && self.ctrl.core.active_local_stream().is_none()
+        {
+            self.last_link_check = Some(std::time::Instant::now());
+            if let Some(link) = self.ctrl.take_invite_link() {
+                self.onboarding_invite_text = link;
+                self.onboarding_nick = self.ctrl.settings.nickname.clone();
+                self.entry = Some(Entry::Join);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
+        }
         let video_active = self.video_active();
         if !video_active {
             self.video_view.clear();
@@ -1877,6 +2067,7 @@ impl eframe::App for SincroApp {
             self.render_main_stage(ctx);
         }
 
+        self.entry_dialog(ctx);
         self.render_modals(ctx);
         self.render_toasts(ctx);
         self.updater.show(

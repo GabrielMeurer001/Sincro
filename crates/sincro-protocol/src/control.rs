@@ -187,6 +187,9 @@ pub enum ControlMessage {
         stream_id: StreamId,
         packet: bytes::Bytes,
     },
+    InviteReceived {
+        group_id: GroupId,
+    },
 }
 
 pub fn encode_control_frame(env: &ControlEnvelope) -> Result<Vec<u8>, ProtocolError> {

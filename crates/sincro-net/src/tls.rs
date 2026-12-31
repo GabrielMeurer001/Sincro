@@ -89,6 +89,7 @@ pub fn extract_ed25519_pubkey(cert: &CertificateDer<'_>) -> Result<[u8; 32], rus
 #[derive(Debug, Default)]
 pub struct TrustStore {
     approved_keys: RwLock<BTreeSet<[u8; 32]>>,
+    closure_contacts: RwLock<BTreeSet<[u8; 32]>>,
     allow_invite_applicants: RwLock<bool>,
 }
 
@@ -99,6 +100,7 @@ impl TrustStore {
     ) -> Arc<Self> {
         Arc::new(Self {
             approved_keys: RwLock::new(initial_keys.into_iter().collect()),
+            closure_contacts: RwLock::default(),
             allow_invite_applicants: RwLock::new(allow_invite_applicants),
         })
     }
@@ -117,6 +119,12 @@ impl TrustStore {
 
     pub fn is_approved(&self, pub_key: &[u8; 32]) -> bool {
         self.approved_keys.read().is_ok_and(|g| g.contains(pub_key))
+    }
+
+    pub(crate) fn set_closure_contacts(&self, keys: Vec<[u8; 32]>) {
+        if let Ok(mut contacts) = self.closure_contacts.write() {
+            *contacts = keys.into_iter().collect();
+        }
     }
 
     pub fn allows_applicant_handshake(&self) -> bool {
@@ -160,7 +168,15 @@ impl ClientCertVerifier for MutualClientVerifier {
         _now: UnixTime,
     ) -> Result<ClientCertVerified, rustls::Error> {
         let pub_key = extract_ed25519_pubkey(end_entity)?;
-        if self.trust.is_approved(&pub_key) || self.trust.allows_applicant_handshake() {
+        // Former contacts may request a signed closure, never receive live broadcasts.
+        if self.trust.is_approved(&pub_key)
+            || self.trust.allows_applicant_handshake()
+            || self
+                .trust
+                .closure_contacts
+                .read()
+                .is_ok_and(|keys| keys.contains(&pub_key))
+        {
             Ok(ClientCertVerified::assertion())
         } else {
             Err(rustls::Error::InvalidCertificate(

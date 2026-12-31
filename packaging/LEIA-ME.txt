@@ -5,12 +5,18 @@ Windows 11 x64
    Abra o programa com dois cliques. Ele já vem compilado.
 2. Instale o Radmin VPN em cada PC e conecte os amigos à mesma rede.
    https://www.radmin-vpn.com/
-3. Uma pessoa cria o grupo e copia o código em Convite e membros.
-   As demais usam Entrar com convite. O dono aprova cada novo membro.
+3. Quem cria o grupo usa Convidar amigos e Copiar link. Mantenha o grupo aberto.
+   Os amigos colam o link ou o código em Entrar com convite. O dono aprova
+   cada novo membro. Se necessário, confira o Radmin e use Tentar de novo.
+   Para abrir links sincro:// diretamente, use Configurações > Perfil >
+   Ativar links no Windows. A entrada só ocorre depois da confirmação.
 4. Entrem na mesma sala. Uma pessoa escolhe Compartilhar tela e confirma a fonte.
    Os outros clicam para assistir.
 5. Para mudar de grupo, clique no ícone da casa e escolha um dos grupos salvos.
    As redes do Radmin são gerenciadas pelo próprio Radmin.
+6. A lixeira ao lado do grupo apaga a cópia deste PC. Só o dono pode marcar
+   Encerrar para todos. A decisão é definitiva e chega aos amigos quando
+   se reconectam pela VPN a um PC que já recebeu o aviso. Atualize todos os PCs.
 
 Se a VPN não aparecer, confira o adaptador em Configurações.
 Se um amigo já aprovado aparecer offline, atualizem os dois PCs. O dono abre o

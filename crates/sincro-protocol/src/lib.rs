@@ -13,7 +13,8 @@ use thiserror::Error;
 use uuid::Uuid;
 
 pub const PROTOCOL_MAJOR: u16 = 1;
-pub const PROTOCOL_MINOR: u16 = 2;
+pub const PROTOCOL_MINOR: u16 = 3;
+pub const INVITE_RECEIPT_MINOR: u16 = 3;
 pub const OPUS_MINOR: u16 = 2;
 pub const OPUS_PACKET_BYTES: usize = 320;
 
@@ -246,6 +247,31 @@ pub struct SignedGroupManifest {
 }
 
 impl SignedGroupManifest {
+    pub fn close(&self, key: &SigningKey, now: u64) -> Result<Self, ProtocolError> {
+        self.verify()?;
+        let mut body = self.body.clone();
+        body.revision = u64::MAX;
+        body.updated_at_unix = now;
+        body.group_name = "Encerrado".into();
+        body.members.clear();
+        body.fixed_rooms.clear();
+        body.removed_rooms.clear();
+        Self::sign(body, key)
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.body.revision == u64::MAX
+            && self.body.members.is_empty()
+            && self.body.fixed_rooms.is_empty()
+    }
+
+    pub fn closes(&self, group: &Self) -> bool {
+        self.is_closed()
+            && self.body.group_id == group.body.group_id
+            && self.body.owner_public_key == group.body.owner_public_key
+            && self.verify().is_ok()
+    }
+
     pub fn sign(body: GroupManifestBody, owner_key: &SigningKey) -> Result<Self, ProtocolError> {
         let expected_pub = owner_key.verifying_key().to_bytes();
         if body.owner_public_key != expected_pub
@@ -335,6 +361,14 @@ pub struct InviteToken {
 }
 
 impl InviteToken {
+    pub const LINK_PREFIX: &'static str = "sincro://entrar/";
+
+    pub fn link(&self) -> Result<String, ProtocolError> {
+        Ok(self
+            .encode_string()?
+            .replacen("SINCRO1:", Self::LINK_PREFIX, 1))
+    }
+
     pub fn encode_string(&self) -> Result<String, ProtocolError> {
         let raw = postcard::to_stdvec(self).map_err(|e| ProtocolError::Codec(e.to_string()))?;
         Ok(format!("SINCRO1:{}", URL_SAFE_NO_PAD.encode(raw)))
@@ -344,6 +378,7 @@ impl InviteToken {
         let trimmed = input.trim();
         let b64 = trimmed
             .strip_prefix("SINCRO1:")
+            .or_else(|| trimmed.strip_prefix(Self::LINK_PREFIX))
             .ok_or(ProtocolError::InvalidMagic)?;
         if b64.len() > 2048 {
             return Err(ProtocolError::PayloadTooLarge {
@@ -354,8 +389,16 @@ impl InviteToken {
         let raw = URL_SAFE_NO_PAD
             .decode(b64)
             .map_err(|e| ProtocolError::Codec(e.to_string()))?;
-        let token: Self =
-            postcard::from_bytes(&raw).map_err(|e| ProtocolError::Codec(e.to_string()))?;
+        let (token, rest): (Self, _) =
+            postcard::take_from_bytes(&raw).map_err(|e| ProtocolError::Codec(e.to_string()))?;
+        if !rest.is_empty()
+            || !token.bootstrap_addr.is_ipv4()
+            || token.bootstrap_addr.ip().is_unspecified()
+            || token.bootstrap_addr.ip().is_multicast()
+            || token.bootstrap_addr.port() == 0
+        {
+            return Err(ProtocolError::InvalidMagic);
+        }
         if token.version != PROTOCOL_MAJOR {
             return Err(ProtocolError::IncompatibleVersion {
                 got_major: token.version,
@@ -433,6 +476,11 @@ mod tests {
         let encoded = token.encode_string().unwrap();
         let decoded = InviteToken::decode_string(&encoded).unwrap();
         assert_eq!(token, decoded);
+        let link = token.link().unwrap();
+        assert!(link.starts_with("sincro://entrar/"));
+        assert_eq!(InviteToken::decode_string(&link).unwrap(), token);
+        assert!(InviteToken::decode_string(&format!("{link}?extra=1")).is_err());
+        assert!(InviteToken::decode_string(&format!("{link}AAAA")).is_err());
 
         assert!(InviteToken::decode_string("INVALID:abc").is_err());
         assert!(InviteToken::decode_string(&format!("SINCRO1:{}", "A".repeat(3000))).is_err());

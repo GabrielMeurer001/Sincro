@@ -502,18 +502,6 @@ pub fn first_field(ui: &mut Ui, text: &mut dyn egui::TextBuffer, hint: &str) {
     }
 }
 
-/// Campo para colar um código longo.
-pub fn code_field(ui: &mut Ui, text: &mut dyn egui::TextBuffer, rows: usize) -> Response {
-    ui.add(
-        TextEdit::multiline(text)
-            .font(FontId::monospace(12.5))
-            .margin(Margin::symmetric(14, 11))
-            .background_color(BG)
-            .desired_rows(rows)
-            .desired_width(f32::INFINITY),
-    )
-}
-
 /// Caixa de informação com contorno colorido.
 pub fn info(ui: &mut Ui, color: Color32, content: impl FnOnce(&mut Ui)) {
     Frame::NONE

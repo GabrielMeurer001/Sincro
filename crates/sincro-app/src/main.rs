@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod links;
 mod runtime;
 mod style;
 mod ui;
@@ -10,6 +11,10 @@ use runtime::AppController;
 use ui::SincroApp;
 
 fn main() -> eframe::Result<()> {
+    let Some(_instance) = links::launch().map_err(|e| eframe::Error::AppCreation(Box::new(e)))?
+    else {
+        return Ok(());
+    };
     if eframe::wgpu::Backends::from_env().is_none() {
         match run(true) {
             Err(eframe::Error::Wgpu(err)) => eprintln!("OpenGL indisponível: {err}"),

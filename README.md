@@ -12,11 +12,19 @@
 
 ![Sala Jogos com a lista de amigos, a sala ativa em verde e o botão Compartilhar tela no canto inferior direito](media/sala.png)
 
+## Convites e grupos na 0.3.4
+
+Dentro do grupo, abra **Convidar amigos** e escolha **Copiar link** ou **Copiar código**. Os dois funcionam em **Entrar com convite**. O Sincro mostra quando o dono recebe o pedido. Quem já tem aprovação pode usar um convite atualizado para reconectar sem repetir a aprovação.
+
+Para abrir links diretamente, use **Configurações → Perfil → Ativar links no Windows**. Essa opção associa `sincro://` ao executável atual na sua conta. Se mover o programa, ative de novo. O link abre a confirmação de entrada. Se o aplicativo de mensagens não reconhecer o link, copie o texto inteiro e cole no Sincro.
+
+Em **Seus grupos**, a lixeira permite [apagar uma cópia ou encerrar um grupo](#apagar-um-grupo).
+
 ## Reconexão na 0.3.3
 
 Cada PC guarda o endereço dos amigos aprovados para reencontrá-los ao reabrir o grupo. Em **Seus grupos**, confira a quantidade de membros para distinguir grupos com o mesmo nome.
 
-Se vocês já estavam aprovados e aparecem offline, usem a versão nova nos dois PCs e entrem na mesma rede do Radmin. O dono abre o grupo que inclui os dois e copia um convite em **Convite e membros**. O amigo volta à tela inicial e usa **Entrar com convite**. O Sincro reconhece o grupo salvo e tenta o endereço atualizado sem pedir nova aprovação. Depois da reconexão, basta abrir o grupo salvo.
+Se vocês já estavam aprovados e aparecem offline, atualizem os dois PCs e entrem na mesma rede do Radmin. O dono abre o grupo que inclui os dois e envia um novo link. O amigo volta à tela inicial e usa **Entrar com convite**. Depois da reconexão, basta abrir o grupo salvo.
 
 ## Correção da 0.3.2
 
@@ -52,8 +60,8 @@ Cada usuário tem uma identidade própria em `%LOCALAPPDATA%\Sincro`. Distribua 
 
 | Quem | Como entrar |
 | --- | --- |
-| Quem cria o grupo | Clique em **Criar um grupo**, informe o nome e seu apelido e escolha **Criar grupo e entrar**. Abra **Convite e membros** na barra lateral e clique em **Copiar convite**. |
-| Quem recebe o convite | Clique em **Entrar com convite**, cole o código, confira os dados do grupo e clique em **Pedir para entrar**. |
+| Quem cria o grupo | Clique em **Criar um grupo**, informe o nome e seu apelido e escolha **Criar grupo e entrar**. Abra **Convidar amigos**, clique em **Copiar link** e compartilhe em particular. Mantenha esse grupo aberto. |
+| Quem recebe o convite | Clique em **Entrar com convite**, cole o link ou o código, confira o grupo e a identificação do dono e clique em **Entrar no grupo**. |
 | Quem criou o grupo | Confira cada pedido antes de clicar em **Aprovar**. |
 
 <p align="center"><img src="media/entrada.png" width="760" alt="Criação do grupo com as salas Geral, Jogos e Desenvolvimento"></p>
@@ -71,6 +79,15 @@ Clique na **casa** na barra lateral. Isso encerra a transmissão ou a reproduç�
 ![Início com os grupos Amigos e Faculdade à esquerda e as opções de criar e entrar à direita](media/grupos.png)
 
 O Sincro mantém um grupo ativo por vez e reabre o último ao iniciar. Para começar na lista, volte ao início antes de fechar. Se precisar mudar de rede, faça isso no Radmin VPN.
+
+## Apagar um grupo
+
+Clique na **casa** e depois na lixeira ao lado do grupo. Confira o nome, os membros e o identificador antes de confirmar.
+
+- **Apagar deste PC** remove só a cópia local. Um membro pode voltar com um convite. Se você é o dono, apagar sua cópia também tira seu acesso à administração desse grupo.
+- **Encerrar para todos** aparece apenas para o dono. Marque a opção e confirme para encerrar definitivamente. Mantenha o Sincro aberto na VPN. Cada membro recebe o aviso quando tenta se reconectar ao dono ou a outro PC que já recebeu a decisão. Até lá, uma cópia offline pode continuar visível e utilizável. Atualizem todos os PCs para a versão 0.3.4 ou posterior.
+
+O Sincro guarda o aviso assinado e as chaves públicas dos contatos para propagar o encerramento e bloquear convites antigos. A rede do Radmin e os outros grupos são preservados.
 
 ## Som da transmissão
 

@@ -16,6 +16,8 @@ pub const SETTINGS_SCHEMA_VERSION: u16 = 1;
 
 #[derive(Debug, Error)]
 pub enum StorageError {
+    #[error("O grupo mudou. Confira a lista e tente novamente.")]
+    GroupChanged,
     #[error("erro de E/S em {path}: {source}")]
     Io {
         path: PathBuf,
@@ -103,6 +105,12 @@ pub struct StoredPeers {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClosedGroup {
+    pub proof: SignedGroupManifest,
+    pub contacts: Vec<[u8; 32]>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct IdentityDiskRecord {
     version: u16,
     public_key: [u8; 32],
@@ -169,6 +177,71 @@ impl DataStore {
         self.root.join(format!("group-{id}.json"))
     }
 
+    pub fn delete_saved(&self, group: &SignedGroupManifest) -> Result<(), StorageError> {
+        let path = self.saved_path(group.body.group_id);
+        if load_json_checked(&path)?.as_ref() != Some(group) {
+            return Err(StorageError::GroupChanged);
+        }
+        fs::remove_file(&path).map_err(|source| StorageError::Io { path, source })
+    }
+
+    pub fn record_closure(
+        &self,
+        group: &SignedGroupManifest,
+        proof: SignedGroupManifest,
+        active: bool,
+    ) -> Result<ClosedGroup, StorageError> {
+        let path = if active {
+            self.group_path()
+        } else {
+            self.saved_path(group.body.group_id)
+        };
+        if !proof.closes(group) || load_json_checked(&path)?.as_ref() != Some(group) {
+            return Err(StorageError::GroupChanged);
+        }
+        let closed = ClosedGroup {
+            proof,
+            contacts: group.body.members.iter().map(|m| m.public_key).collect(),
+        };
+        // Persist the signed decision first so a crash cannot reopen the old copy.
+        save_json_atomic(&self.closure_path(group), &closed)?;
+        if let Err(err) = fs::remove_file(&path) {
+            tracing::warn!("Grupo encerrado, mas a cópia anterior não pôde ser removida: {err}");
+        }
+        Ok(closed)
+    }
+
+    fn closure_path(&self, group: &SignedGroupManifest) -> PathBuf {
+        self.root.join(format!(
+            "closed-{}-{}.json",
+            group.body.group_id, group.body.owner_id
+        ))
+    }
+
+    pub fn closed_groups(&self) -> Result<Vec<ClosedGroup>, StorageError> {
+        let io = |source| StorageError::Io {
+            path: self.root.clone(),
+            source,
+        };
+        let mut closed = Vec::new();
+        for entry in fs::read_dir(&self.root).map_err(io)? {
+            let path = entry.map_err(io)?.path();
+            if path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|s| s.starts_with("closed-") && s.ends_with(".json"))
+                && let Some(record) = load_json_checked::<ClosedGroup>(&path)?
+                && path == self.closure_path(&record.proof)
+                && record.proof.is_closed()
+                && record.proof.verify().is_ok()
+                && record.contacts.len() <= sincro_protocol::MAX_GROUP_MEMBERS
+            {
+                closed.push(record);
+            }
+        }
+        Ok(closed)
+    }
+
     // group.json is the active group, including installations from 0.1.0.
     pub fn park_group(&self, manifest: &SignedGroupManifest) -> Result<(), StorageError> {
         let path = self.saved_path(manifest.body.group_id);
@@ -196,6 +269,7 @@ impl DataStore {
                 && path == self.saved_path(m.body.group_id)
                 && m.verify().is_ok()
                 && m.is_member_approved(local)
+                && !self.closure_path(&m).try_exists().map_err(io)?
             {
                 groups.push(m);
             }
@@ -331,7 +405,6 @@ pub fn write_atomic_with_backup(path: &Path, data: &[u8]) -> Result<(), StorageE
 
     if path.exists() {
         let _ = fs::copy(path, &bak);
-        let _ = fs::remove_file(path);
     }
     fs::rename(&tmp, path).map_err(|source| StorageError::Io {
         path: path.to_path_buf(),
