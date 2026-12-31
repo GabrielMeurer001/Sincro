@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::net::{TcpListener, TcpSocket, TcpStream, UdpSocket};
 use tokio::sync::{Mutex, mpsc};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
@@ -67,6 +67,7 @@ pub enum NetEvent {
     ControlReceived {
         from: PeerId,
         from_public_key: [u8; 32],
+        remote_ip: IpAddr,
         message: ControlMessage,
     },
     VideoFrameReceived {
@@ -372,6 +373,7 @@ impl PeerNode {
                                         if let Some(tcp_addr) = tcp_fallback {
                                             if let Err(tcp_err) = connect_tcp_tls_fallback(
                                                 tcp_addr,
+                                                config.bind_ip,
                                                 &id_c,
                                                 trust_c,
                                                 expected_key,
@@ -556,22 +558,6 @@ async fn handle_quic_connection(
     let remote_peer_id = PeerId::from_public_key(&remote_pubkey);
     let remote_addr = conn.remote_address();
 
-    // Deterministic tie-breaker when both peers connect simultaneously.
-    {
-        let guard = peers.lock().await;
-        if guard.contains_key(&remote_peer_id) {
-            let keep_new = if is_outbound {
-                local_peer_id > remote_peer_id
-            } else {
-                remote_peer_id > local_peer_id
-            };
-            if !keep_new {
-                conn.close(0u32.into(), b"duplicate-connection");
-                return;
-            }
-        }
-    }
-
     let (send_stream, recv_stream) = if is_outbound {
         match conn.open_bi().await {
             Ok((mut s, mut r)) => {
@@ -624,9 +610,15 @@ async fn handle_quic_connection(
 
     let (control_tx, mut control_rx) = mpsc::channel::<Vec<u8>>(64);
     let (video_tx, mut video_rx) = mpsc::channel::<OutboundVideoPacket>(MAX_OUTBOUND_VIDEO_QUEUE);
+    let session = control_tx.downgrade();
 
     {
         let mut guard = peers.lock().await;
+        // Choose the same initiator on both ends, atomically with registration.
+        if guard.contains_key(&remote_peer_id) && is_outbound != (local_peer_id > remote_peer_id) {
+            conn.close(0u32.into(), b"duplicate-connection");
+            return;
+        }
         if let Some(old) = guard.insert(
             remote_peer_id,
             PeerTransportHandle {
@@ -727,6 +719,7 @@ async fn handle_quic_connection(
                     .send(NetEvent::ControlReceived {
                         from: remote_peer_id,
                         from_public_key: remote_pubkey,
+                        remote_ip: remote_addr.ip(),
                         message: env.message,
                     })
                     .await
@@ -742,18 +735,43 @@ async fn handle_quic_connection(
     writer_task.abort();
     video_writer_task.abort();
     dgram_reader_task.abort();
-    peers.lock().await.remove(&remote_peer_id);
+    finish_session(
+        &peers,
+        remote_peer_id,
+        session,
+        &event_tx,
+        disconnect_reason,
+    )
+    .await;
+}
+
+async fn finish_session(
+    peers: &Mutex<HashMap<PeerId, PeerTransportHandle>>,
+    peer_id: PeerId,
+    session: mpsc::WeakSender<Vec<u8>>,
+    event_tx: &mpsc::Sender<NetEvent>,
+    reason: String,
+) {
+    // A superseded reader must not take the current session offline.
+    let mut guard = peers.lock().await;
+    if let Some(current) = guard.get(&peer_id)
+        && !session
+            .upgrade()
+            .is_some_and(|tx| tx.same_channel(&current.control_tx))
+    {
+        return;
+    }
+    guard.remove(&peer_id);
+    drop(guard);
     let _ = event_tx
-        .send(NetEvent::PeerDisconnected {
-            peer_id: remote_peer_id,
-            reason: disconnect_reason,
-        })
+        .send(NetEvent::PeerDisconnected { peer_id, reason })
         .await;
 }
 
 /// Authenticated TLS/TCP fallback: framed control (`0x01`) + bounded video (`0x02`).
 async fn connect_tcp_tls_fallback(
     addr: SocketAddr,
+    bind_ip: Ipv4Addr,
     id: &IdentityCert,
     trust: Arc<TrustStore>,
     expected_key: Option<[u8; 32]>,
@@ -762,7 +780,11 @@ async fn connect_tcp_tls_fallback(
 ) -> Result<(), String> {
     let tls_cfg = build_rustls_client_config(id, trust, expected_key)?;
     let connector = TlsConnector::from(Arc::new(tls_cfg));
-    let tcp = tokio::time::timeout(Duration::from_secs(4), TcpStream::connect(addr))
+    let socket = TcpSocket::new_v4().map_err(|e| e.to_string())?;
+    socket
+        .bind(SocketAddr::from((bind_ip, 0)))
+        .map_err(|e| e.to_string())?;
+    let tcp = tokio::time::timeout(Duration::from_secs(4), socket.connect(addr))
         .await
         .map_err(|_| "timeout TCP".to_string())?
         .map_err(|e| e.to_string())?;
@@ -814,6 +836,7 @@ async fn run_tcp_tls_session<S>(
     let (mut reader, mut writer) = tokio::io::split(stream);
     let (control_tx, mut control_rx) = mpsc::channel::<Vec<u8>>(64);
     let (video_tx, mut video_rx) = mpsc::channel::<OutboundVideoPacket>(2);
+    let session = control_tx.downgrade();
 
     peers.lock().await.insert(
         remote_peer_id,
@@ -886,6 +909,7 @@ async fn run_tcp_tls_session<S>(
                     .send(NetEvent::ControlReceived {
                         from: remote_peer_id,
                         from_public_key: remote_pubkey,
+                        remote_ip: remote_addr.ip(),
                         message: env.message,
                     })
                     .await;
@@ -928,13 +952,7 @@ async fn run_tcp_tls_session<S>(
     };
 
     write_task.abort();
-    peers.lock().await.remove(&remote_peer_id);
-    let _ = event_tx
-        .send(NetEvent::PeerDisconnected {
-            peer_id: remote_peer_id,
-            reason,
-        })
-        .await;
+    finish_session(&peers, remote_peer_id, session, &event_tx, reason).await;
 }
 
 #[cfg(test)]
@@ -968,6 +986,76 @@ mod tests {
             PeerNode::start(key, cfg, vec![], false).await,
             Err(NetError::ForbiddenUnspecifiedBind)
         ));
+    }
+
+    #[tokio::test]
+    async fn replacing_a_connection_keeps_the_new_control_channel() {
+        let a = SigningKey::generate(&mut OsRng);
+        let b = SigningKey::generate(&mut OsRng);
+        let keys = vec![a.verifying_key().to_bytes(), b.verifying_key().to_bytes()];
+        let mut low = PeerNode::start(a, loopback_cfg(), keys.clone(), false)
+            .await
+            .unwrap();
+        let mut high = PeerNode::start(b, loopback_cfg(), keys, false)
+            .await
+            .unwrap();
+        if low.local_peer_id > high.local_peer_id {
+            std::mem::swap(&mut low, &mut high);
+        }
+        for reverse in [false, true] {
+            let (client, server) = if reverse {
+                (&mut high, &mut low)
+            } else {
+                (&mut low, &mut high)
+            };
+            client
+                .send_command(NetCommand::ConnectPeer {
+                    addr: server.quic_addr,
+                    expected_key: None,
+                    tcp_fallback: None,
+                })
+                .await
+                .unwrap();
+            for node in [client, server] {
+                let event = tokio::time::timeout(Duration::from_secs(2), node.recv_event())
+                    .await
+                    .unwrap();
+                assert!(
+                    matches!(event, Some(NetEvent::PeerConnected { .. })),
+                    "{event:?}"
+                );
+            }
+        }
+        for reverse in [true, false] {
+            let (sender, receiver) = if reverse {
+                (&high, &mut low)
+            } else {
+                (&low, &mut high)
+            };
+            sender
+                .send_command(NetCommand::SendControl {
+                    to: receiver.local_peer_id,
+                    message: ControlMessage::Ping {
+                        nonce: 1,
+                        sent_at_ms: 1,
+                    },
+                })
+                .await
+                .unwrap();
+            let event = tokio::time::timeout(Duration::from_secs(2), receiver.recv_event())
+                .await
+                .unwrap();
+            assert!(
+                matches!(
+                    event,
+                    Some(NetEvent::ControlReceived {
+                        message: ControlMessage::Ping { .. },
+                        ..
+                    })
+                ),
+                "{event:?}"
+            );
+        }
     }
 
     #[tokio::test]

@@ -99,7 +99,7 @@ pub struct StoredPeerEntry {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct StoredPeers {
     pub schema_version: u16,
-    pub peers: BTreeMap<PeerId, StoredPeerEntry>,
+    pub peers: BTreeMap<String, StoredPeerEntry>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -342,6 +342,29 @@ pub fn write_atomic_with_backup(path: &Path, data: &[u8]) -> Result<(), StorageE
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn approved_peer_survives_reopening_legacy_empty_cache() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let store = DataStore::new(dir.clone()).unwrap();
+        fs::write(store.peers_path(), r#"{"schema_version":1,"peers":{}}"#).unwrap();
+        let mut cache = store.load_peers().unwrap();
+        let id = PeerId([7; 16]).fingerprint();
+        let addr = "26.1.2.3:45451".parse().unwrap();
+        cache.peers.insert(
+            id.clone(),
+            StoredPeerEntry {
+                quic_addr: Some(addr),
+                tcp_port: 45452,
+                ..Default::default()
+            },
+        );
+        store.save_peers(&cache).unwrap();
+        let restored = store.load_peers().unwrap();
+        assert_eq!(restored.peers[&id].quic_addr, Some(addr));
+        assert_eq!(restored.peers[&id].tcp_port, 45452);
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn switch_groups_keeps_legacy_manifest_and_only_one_active() {

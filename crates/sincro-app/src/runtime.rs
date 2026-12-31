@@ -209,7 +209,7 @@ pub struct AppController {
     store: DataStore,
     signing_key: SigningKey,
     pub settings: AppSettings,
-    pub stored_peers: StoredPeers,
+    stored_peers: Option<StoredPeers>,
     pub core: CoreState,
     pub radmin_info: RadminInstallInfo,
     pub adapters: Vec<NetworkAdapterInfo>,
@@ -250,8 +250,22 @@ impl AppController {
     pub fn init() -> Result<Self, String> {
         let data_dir = local_app_data_dir();
         let store = DataStore::new(data_dir).map_err(|e| e.to_string())?;
-        let log_guard = sincro_core::init_logging(&store.logs_dir());
+        let mut controller = Self::load(store)?;
+        controller._log_guard = sincro_core::init_logging(&controller.store.logs_dir());
 
+        if controller.settings.launch_radmin_on_start
+            && controller.radmin_info.installed
+            && !controller.radmin_info.running
+        {
+            let _ = controller.launch_radmin();
+        }
+        if controller.core.manifest.is_some() && controller.active_adapter.is_some() {
+            controller.restart_network();
+        }
+        Ok(controller)
+    }
+
+    fn load(store: DataStore) -> Result<Self, String> {
         let mut config_warning = None;
         let settings = match store.load_settings() {
             Ok(Some(s)) => s,
@@ -269,7 +283,12 @@ impl AppController {
             .map_err(|e| format!("Erro na identidade local (DPAPI): {e}"))?;
         let pub_key = signing_key.verifying_key().to_bytes();
 
-        let stored_peers = store.load_peers().unwrap_or_default();
+        let stored_peers = store
+            .load_peers()
+            .map_err(|err| {
+                config_warning = Some(format!("Endereços de reconexão indisponíveis: {err}"));
+            })
+            .ok();
         let mut core = CoreState::new(pub_key, settings.nickname.clone());
 
         match store.load_group() {
@@ -290,13 +309,7 @@ impl AppController {
             }
         }
 
-        // Hydrate cached endpoints from peers.json.
-        for (peer_id, entry) in &stored_peers.peers {
-            if let Some(p) = core.peers.get_mut(peer_id) {
-                p.endpoint = entry.quic_addr;
-                p.tcp_port = entry.tcp_port;
-            }
-        }
+        Self::restore_endpoints(&mut core, stored_peers.as_ref());
 
         let radmin_info = VpnProvider::inspect_installation(settings.radmin_custom_path.as_deref());
         let adapters = VpnProvider::enumerate_adapters().unwrap_or_default();
@@ -341,7 +354,7 @@ impl AppController {
             playback: None,
             muted: false,
             volume: 100,
-            _log_guard: log_guard,
+            _log_guard: None,
             started_at: Instant::now(),
             last_tick: Instant::now(),
             last_heartbeat_sent: Instant::now(),
@@ -353,18 +366,8 @@ impl AppController {
             pending_pings: BTreeMap::new(),
         };
 
-        // Respect user consent preference to launch Radmin on start if installed and stopped.
-        if controller.settings.launch_radmin_on_start
-            && controller.radmin_info.installed
-            && !controller.radmin_info.running
-        {
-            let _ = controller.launch_radmin();
-        }
-
         if controller.core.manifest.is_none() {
             controller.refresh_saved_groups();
-        } else if controller.active_adapter.is_some() {
-            controller.restart_network();
         }
 
         Ok(controller)
@@ -591,7 +594,17 @@ impl AppController {
         self.refresh_saved_groups();
     }
 
-    pub fn open_saved(&mut self, index: usize) {
+    fn restore_endpoints(core: &mut CoreState, stored: Option<&StoredPeers>) {
+        let Some(stored) = stored else { return };
+        for (id, peer) in &mut core.peers {
+            if let Some(entry) = stored.peers.get(&id.fingerprint()) {
+                peer.endpoint = entry.quic_addr;
+                peer.tcp_port = entry.tcp_port;
+            }
+        }
+    }
+
+    pub fn open_saved(&mut self, index: usize, invite: Option<&InviteToken>) {
         let Some(group) = self.saved_groups.get(index) else {
             return;
         };
@@ -608,11 +621,12 @@ impl AppController {
             self.push_toast(format!("Não foi possível abrir o grupo: {err}"), true);
             return;
         }
-        for (id, peer) in &mut core.peers {
-            if let Some(entry) = self.stored_peers.peers.get(id) {
-                peer.endpoint = entry.quic_addr;
-                peer.tcp_port = entry.tcp_port;
-            }
+        Self::restore_endpoints(&mut core, self.stored_peers.as_ref());
+        if let Some(invite) = invite
+            && let Some(owner) = core.peers.get_mut(&invite.owner_id)
+        {
+            owner.endpoint = Some(invite.bootstrap_addr);
+            owner.tcp_port = invite.tcp_fallback_port;
         }
         self.pending_invite_sent = None;
         self.core = core;
@@ -645,6 +659,14 @@ impl AppController {
         }
     }
 
+    fn tcp_listen_port(&self) -> u16 {
+        self.net
+            .as_ref()
+            .and_then(|node| node.tcp_addr)
+            .map(|addr| addr.port())
+            .unwrap_or(self.settings.tcp_fallback_port)
+    }
+
     pub fn generate_invite_string(&self) -> Result<String, String> {
         let manifest = self.core.manifest.as_ref().ok_or("Nenhum grupo ativo")?;
         let ip = self
@@ -664,7 +686,7 @@ impl AppController {
             owner_id: manifest.body.owner_id,
             owner_public_key: manifest.body.owner_public_key,
             bootstrap_addr: SocketAddr::new(IpAddr::V4(ip), quic_port),
-            tcp_fallback_port: self.settings.tcp_fallback_port,
+            tcp_fallback_port: self.tcp_listen_port(),
         };
         token.encode_string().map_err(|e| e.to_string())
     }
@@ -684,7 +706,7 @@ impl AppController {
         if let Some(index) = self.saved_groups.iter().position(|m| {
             m.body.group_id == token.group_id && m.body.owner_public_key == token.owner_public_key
         }) {
-            self.open_saved(index);
+            self.open_saved(index, Some(&token));
             return;
         }
         if self.net.is_none() {
@@ -1533,7 +1555,6 @@ impl AppController {
             NetEvent::PeerConnected {
                 peer_id,
                 public_key,
-                remote_addr,
                 transport,
                 ..
             } => {
@@ -1571,15 +1592,10 @@ impl AppController {
                             session_id: self.core.local_session_id,
                             nickname: self.core.local_nickname.clone(),
                             quic_port,
-                            tcp_port: self.settings.tcp_fallback_port,
+                            tcp_port: self.tcp_listen_port(),
                             manifest_revision: manifest.body.revision,
                             supports_datagrams: transport == "QUIC",
                         },
-                    );
-                    self.remember_peer_endpoint(
-                        peer_id,
-                        remote_addr,
-                        self.settings.tcp_fallback_port,
                     );
                 }
             }
@@ -1602,9 +1618,10 @@ impl AppController {
             NetEvent::ControlReceived {
                 from,
                 from_public_key,
+                remote_ip,
                 message,
             } => {
-                self.handle_control_message(from, from_public_key, message);
+                self.handle_control_message(from, from_public_key, remote_ip, message);
             }
             NetEvent::VideoFrameReceived {
                 from,
@@ -1686,6 +1703,7 @@ impl AppController {
         &mut self,
         from: PeerId,
         from_pubkey: [u8; 32],
+        remote_ip: IpAddr,
         message: ControlMessage,
     ) {
         // Unapproved peers may ONLY send MemberInvite or receive MemberApproved.
@@ -1726,12 +1744,20 @@ impl AppController {
             }
             ControlMessage::MemberApproved { manifest } => {
                 if let Some(invite) = &self.pending_invite_sent
+                    && from == invite.owner_id
+                    && from_pubkey == invite.owner_public_key
+                    && manifest.is_member_approved(self.core.local_peer_id)
                     && manifest.body.group_id == invite.group_id
                     && manifest.body.owner_public_key == invite.owner_public_key
                 {
                     match self.core.apply_manifest(manifest.clone()) {
                         Ok(_) => {
                             let _ = self.store.save_group(&manifest);
+                            self.remember_peer_endpoint(
+                                from,
+                                SocketAddr::new(remote_ip, invite.bootstrap_addr.port()),
+                                invite.tcp_fallback_port,
+                            );
                             self.saved_groups.clear();
                             self.pending_invite_sent = None;
                             self.sync_network_trust();
@@ -1758,7 +1784,7 @@ impl AppController {
                                     session_id: self.core.local_session_id,
                                     nickname: self.core.local_nickname.clone(),
                                     quic_port,
-                                    tcp_port: self.settings.tcp_fallback_port,
+                                    tcp_port: self.tcp_listen_port(),
                                     manifest_revision: manifest.body.revision,
                                     supports_datagrams: true,
                                 },
@@ -1812,15 +1838,17 @@ impl AppController {
                 } else {
                     self.opus_peers.remove(&from);
                 }
-                let ep = self
-                    .core
-                    .peers
-                    .get(&from)
-                    .and_then(|p| p.endpoint)
-                    .map(|a| SocketAddr::new(a.ip(), quic_port));
-                let _ = self
-                    .core
-                    .set_peer_online(from, nickname, ep, tcp_port, session_id, now_ms);
+                // The TCP source port can be ephemeral. Only Hello advertises the listening ports.
+                let ep = SocketAddr::new(remote_ip, quic_port);
+                let _ = self.core.set_peer_online(
+                    from,
+                    nickname,
+                    Some(ep),
+                    tcp_port,
+                    session_id,
+                    now_ms,
+                );
+                self.remember_peer_endpoint(from, ep, tcp_port);
                 self.send_control(
                     from,
                     ControlMessage::HelloAck {
@@ -1839,7 +1867,10 @@ impl AppController {
                 self.sync_state_with_peer(from, manifest_revision);
             }
             ControlMessage::HelloAck {
+                protocol_major,
                 protocol_minor,
+                group_id,
+                peer_id,
                 accepted,
                 reason,
                 session_id,
@@ -1847,6 +1878,12 @@ impl AppController {
                 manifest_revision,
                 ..
             } => {
+                if protocol_major != PROTOCOL_MAJOR
+                    || self.core.group_id() != Some(group_id)
+                    || peer_id != from
+                {
+                    return;
+                }
                 if !accepted {
                     self.push_toast(
                         format!(
@@ -2241,8 +2278,11 @@ impl AppController {
             p.endpoint = Some(quic_addr);
             p.tcp_port = tcp_port;
             let nick = p.nickname.clone();
-            self.stored_peers.peers.insert(
-                peer_id,
+            let Some(stored) = &mut self.stored_peers else {
+                return;
+            };
+            stored.peers.insert(
+                peer_id.fingerprint(),
                 StoredPeerEntry {
                     nickname: nick,
                     quic_addr: Some(quic_addr),
@@ -2250,7 +2290,12 @@ impl AppController {
                     last_seen_unix: Self::now_unix(),
                 },
             );
-            let _ = self.store.save_peers(&self.stored_peers);
+            if let Err(err) = self.store.save_peers(stored) {
+                self.push_toast(
+                    format!("Erro ao guardar endereço para reconexão: {err}"),
+                    true,
+                );
+            }
         }
     }
 
@@ -2264,7 +2309,6 @@ impl AppController {
         self.shutdown_network();
         self.decoder = None;
         let _ = self.store.save_settings(&self.settings);
-        let _ = self.store.save_peers(&self.stored_peers);
         // IMPORTANT: NEVER close or kill Radmin VPN on exit.
     }
 
@@ -2310,6 +2354,110 @@ impl AppController {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn local_app(dir: PathBuf) -> AppController {
+        let mut app = AppController::load(DataStore::new(dir).unwrap()).unwrap();
+        app.active_adapter = Some(NetworkAdapterInfo {
+            friendly_name: "loopback".into(),
+            description: String::new(),
+            ipv4: Ipv4Addr::LOCALHOST,
+            luid: 0,
+            is_up: true,
+            looks_like_radmin: false,
+            looks_like_vpn: false,
+        });
+        app.settings.enable_udp_discovery = false;
+        app.settings.quic_port = 0;
+        app.settings.tcp_fallback_port = 0;
+        app
+    }
+
+    fn exchange_until(
+        a: &mut AppController,
+        b: &mut AppController,
+        done: impl Fn(&CoreState, &CoreState) -> bool,
+    ) {
+        let start = Instant::now();
+        while !done(&a.core, &b.core) {
+            assert!(
+                start.elapsed() < Duration::from_secs(4),
+                "peers: {:?} / {:?}",
+                a.core.peers,
+                b.core.peers
+            );
+            for app in [&mut *a, &mut *b] {
+                while let Some(event) = app.net.as_mut().unwrap().try_recv_event() {
+                    app.handle_net_event(event);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn invite_then_reopen_without_udp_discovery() {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let mut owner = local_app(root.join("owner"));
+        let mut guest = local_app(root.join("guest"));
+        owner.create_group("Amigos", "Ana");
+        let invite = owner.generate_invite_string().unwrap();
+        let a = owner.core.local_peer_id;
+        let b = guest.core.local_peer_id;
+        guest.join_with_invite(&invite, "Bia");
+        exchange_until(&mut owner, &mut guest, |o, _| {
+            o.pending_applicants.contains_key(&b)
+        });
+        assert!(owner.store.load_peers().unwrap().peers.is_empty());
+        owner.approve_applicant(b);
+        let online = |o: &CoreState, g: &CoreState| {
+            o.peers
+                .get(&b)
+                .is_some_and(|p| p.status == PeerStatus::Online)
+                && g.peers
+                    .get(&a)
+                    .is_some_and(|p| p.status == PeerStatus::Online)
+        };
+        exchange_until(&mut owner, &mut guest, online);
+        let owner_addr = owner.net.as_ref().unwrap().quic_addr;
+        let guest_addr = guest.net.as_ref().unwrap().quic_addr;
+        let owner_tcp = owner.net.as_ref().unwrap().tcp_addr.unwrap().port();
+        let guest_tcp = guest.net.as_ref().unwrap().tcp_addr.unwrap().port();
+        owner.shutdown();
+        guest.shutdown();
+
+        let mut owner = local_app(root.join("owner"));
+        let mut guest = local_app(root.join("guest"));
+        assert_eq!(owner.core.peers[&b].endpoint, Some(guest_addr));
+        assert_eq!(guest.core.peers[&a].endpoint, Some(owner_addr));
+        assert_eq!(guest.core.peers[&a].tcp_port, owner_tcp);
+        assert_eq!(owner.core.peers[&b].tcp_port, guest_tcp);
+        owner.settings.quic_port = owner_addr.port();
+        guest.settings.quic_port = guest_addr.port();
+        owner.restart_network();
+        guest.restart_network();
+        exchange_until(&mut owner, &mut guest, online);
+        let room = owner.core.manifest.as_ref().unwrap().body.fixed_rooms[0].room_id;
+        owner.join_room(room);
+        guest.join_room(room);
+        exchange_until(&mut owner, &mut guest, |o, g| {
+            o.present(b, room) && g.present(a, room)
+        });
+
+        guest.home();
+        owner.home();
+        owner.settings.quic_port = 0;
+        owner.open_saved(0, None);
+        guest.join_with_invite(&owner.generate_invite_string().unwrap(), "Bia");
+        exchange_until(&mut owner, &mut guest, online);
+        assert_eq!(
+            guest.core.peers[&a].endpoint,
+            Some(owner.net.as_ref().unwrap().quic_addr)
+        );
+        assert!(owner.core.pending_applicants.is_empty());
+        owner.shutdown();
+        guest.shutdown();
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     #[ignore = "requires Windows Media Foundation"]

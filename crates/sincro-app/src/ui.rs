@@ -320,7 +320,11 @@ impl SincroApp {
         let mut selected = None;
         for (idx, group) in self.ctrl.saved_groups.iter().enumerate() {
             let face = Face::nth(idx);
-            if style::line(ui, Lead::Face(face), &group.body.group_name, "").clicked() {
+            let members = match group.body.members.len() {
+                1 => "Só você".to_owned(),
+                count => format!("{count} membros"),
+            };
+            if style::line(ui, Lead::Face(face), &group.body.group_name, &members).clicked() {
                 selected = Some(idx);
             }
         }
@@ -336,7 +340,7 @@ impl SincroApp {
                 });
         }
         if let Some(idx) = selected {
-            self.ctrl.open_saved(idx);
+            self.ctrl.open_saved(idx, None);
         }
     }
 

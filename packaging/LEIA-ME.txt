@@ -13,7 +13,10 @@ Windows 11 x64
    As redes do Radmin são gerenciadas pelo próprio Radmin.
 
 Se a VPN não aparecer, confira o adaptador em Configurações.
-Se um amigo já aprovado não aparecer, use Conectar por IP com o IP dele no Radmin.
+Se um amigo já aprovado aparecer offline, atualizem os dois PCs. O dono abre o
+grupo com os dois membros e copia um convite novo. O amigo volta à tela inicial
+e usa Entrar com convite para reconectar o grupo salvo. Também é possível usar
+Conectar por IP com o endereço do amigo no Radmin.
 No Windows 11 N, instale o Media Feature Pack nos recursos opcionais e reinicie.
 
 O Sincro procura atualizações no GitHub ao abrir. Os dados ficam em

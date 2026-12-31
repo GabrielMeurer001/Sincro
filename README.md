@@ -12,6 +12,12 @@
 
 ![Sala Jogos com a lista de amigos, a sala ativa em verde e o botão Compartilhar tela no canto inferior direito](media/sala.png)
 
+## Reconexão na 0.3.3
+
+Cada PC guarda o endereço dos amigos aprovados para reencontrá-los ao reabrir o grupo. Em **Seus grupos**, confira a quantidade de membros para distinguir grupos com o mesmo nome.
+
+Se vocês já estavam aprovados e aparecem offline, usem a versão nova nos dois PCs e entrem na mesma rede do Radmin. O dono abre o grupo que inclui os dois e copia um convite em **Convite e membros**. O amigo volta à tela inicial e usa **Entrar com convite**. O Sincro reconhece o grupo salvo e tenta o endereço atualizado sem pedir nova aprovação. Depois da reconexão, basta abrir o grupo salvo.
+
 ## Correção da 0.3.2
 
 Os botões de minimizar, maximizar, restaurar e fechar agora ficam destacados assim que o cursor passa sobre eles, tanto na janela normal quanto na maximizada.
