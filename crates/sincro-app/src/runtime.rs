@@ -51,6 +51,7 @@ pub struct MediaMetrics {
     pub rx_width: u32,
     pub rx_height: u32,
     pub rx_frames_decoded: u64,
+    decode_failed: bool,
     pub rx_frames_dropped: u64,
     pub rx_bytes: u64,
 }
@@ -65,6 +66,7 @@ pub struct ToastMessage {
 struct PublisherHandle {
     stop_flag: Arc<AtomicBool>,
     force_idr: Arc<AtomicBool>,
+    relay: Arc<AtomicBool>,
     local_preview: Arc<AtomicBool>,
     subscribers: Arc<Mutex<Vec<(PeerId, bool)>>>,
     join: Option<JoinHandle<()>>,
@@ -140,6 +142,9 @@ impl DecoderWorker {
                                     }
                                     Err(e) => {
                                         tracing::error!(err = %e, "falha ao inicializar decoder H.264");
+                                        if let Ok(mut m) = metrics.lock() {
+                                            m.decode_failed = true;
+                                        }
                                         continue;
                                     }
                                 }
@@ -169,6 +174,9 @@ impl DecoderWorker {
                                     }
                                     Err(e) => {
                                         tracing::warn!(err = %e, "erro ao decodificar frame H.264; aguardando IDR");
+                                        if let Ok(mut m) = metrics.lock() {
+                                            m.decode_failed = true;
+                                        }
                                         dec.flush();
                                         waiting_idr = true;
                                     }
@@ -260,6 +268,7 @@ pub struct AppController {
     last_tick: Instant,
     last_heartbeat_sent: Instant,
     last_adapter_check: Instant,
+    watch_started: Instant,
     last_keyframe_req_sent: Instant,
     last_keyframe_req_received: BTreeMap<PeerId, Instant>,
     reconnect_backoff: BTreeMap<PeerId, (Instant, u64)>,
@@ -415,6 +424,7 @@ impl AppController {
             last_tick: Instant::now(),
             last_heartbeat_sent: Instant::now(),
             last_adapter_check: Instant::now(),
+            watch_started: Instant::now(),
             last_keyframe_req_sent: Instant::now() - Duration::from_secs(10),
             last_keyframe_req_received: BTreeMap::new(),
             reconnect_backoff: BTreeMap::new(),
@@ -1492,6 +1502,24 @@ impl AppController {
         preset: VideoPreset,
         sound: Option<sincro_win::audio::Source>,
     ) {
+        let cursor = self.settings.capture_cursor;
+        self.start_publisher(source, preset, sound, move |source| {
+            let capture = CaptureSession::start(source, cursor, preset.target_fps())?;
+            Ok((capture.slot(), capture))
+        });
+    }
+
+    fn start_publisher<T>(
+        &mut self,
+        source: CaptureSource,
+        preset: VideoPreset,
+        sound: Option<sincro_win::audio::Source>,
+        start_capture: impl FnOnce(
+            &CaptureSource,
+        ) -> Result<(Arc<sincro_win::LatestFrameSlot>, T), String>
+        + Send
+        + 'static,
+    ) {
         if self.core.active_room.is_none() {
             self.push_toast("Entre em uma sala antes de compartilhar sua tela.", true);
             return;
@@ -1526,27 +1554,26 @@ impl AppController {
 
         let stop_c = stop_flag.clone();
         let idr_c = force_idr.clone();
+        let relay = Arc::new(AtomicBool::new(false));
+        let relay_c = relay.clone();
         let preview_c = local_preview.clone();
         let subs_c = subscribers.clone();
         let net_cmd = self.net_cmd.clone();
         let preview_slot = self.video_slot.clone();
         let metrics = self.metrics.clone();
-        let capture_cursor = self.settings.capture_cursor;
         let stream_id = info.stream_id;
         let config_epoch = info.config_epoch;
 
         let join = std::thread::Builder::new()
             .name("sincro-wgc-publisher".into())
             .spawn(move || {
-                let mut capture =
-                    match CaptureSession::start(&source, capture_cursor, preset.target_fps()) {
-                        Ok(c) => c,
-                        Err(e) => {
-                            tracing::error!(err = %e, "falha ao iniciar WGC");
-                            return;
-                        }
-                    };
-                let slot = capture.slot();
+                let (slot, _capture) = match start_capture(&source) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        tracing::error!(err = %e, "falha ao iniciar WGC");
+                        return;
+                    }
+                };
                 let mut encoder = match H264Encoder::new(preset, true) {
                     Ok(enc) => enc,
                     Err(e) => {
@@ -1561,6 +1588,9 @@ impl AppController {
 
                 let started = Instant::now();
                 let mut seq = 1u64;
+                let mut on_relay = false;
+                let mut latest = None;
+                let mut last_input = Instant::now() - Duration::from_secs(1);
                 let mut fps_win = Instant::now();
                 let mut frames_in_win = 0u32;
                 let mut bytes_in_win = 0usize;
@@ -1577,16 +1607,54 @@ impl AppController {
                         .unwrap_or_default();
                     let want_preview = preview_c.load(Ordering::Acquire);
 
-                    // Pause encoding opportunistically when nobody is watching and local preview is off.
+                    // WGC may only produce one frame for a static window. Keep the latest for late viewers.
                     if current_subs.is_empty() && !want_preview {
-                        let _ = slot.take();
                         std::thread::sleep(Duration::from_millis(40));
                         continue;
                     }
-
-                    let Some(frame) = slot.wait_frame(Duration::from_millis(40)) else {
+                    let use_relay = relay_c.load(Ordering::Acquire);
+                    if use_relay != on_relay {
+                        drop(encoder);
+                        let next = if use_relay {
+                            H264Encoder::for_relay()
+                        } else {
+                            H264Encoder::new(preset, true)
+                        };
+                        match next {
+                            Ok(enc) => {
+                                encoder = enc;
+                                on_relay = use_relay;
+                                if let Ok(mut m) = metrics.lock() {
+                                    m.encoder_name = encoder.name().to_string();
+                                    m.encoder_hardware = encoder.is_hardware();
+                                }
+                            }
+                            Err(err) => {
+                                tracing::error!(%err, "falha ao adaptar vídeo à rota");
+                                break;
+                            }
+                        }
+                    }
+                    if on_relay && last_input.elapsed() < Duration::from_millis(100) {
+                        std::thread::sleep(
+                            Duration::from_millis(100).saturating_sub(last_input.elapsed()),
+                        );
+                        continue;
+                    }
+                    if let Some(frame) = slot.wait_frame(Duration::from_millis(40)) {
+                        latest = Some(frame);
+                    } else if current_subs.is_empty()
+                        || last_input.elapsed() < Duration::from_millis(200)
+                    {
+                        continue;
+                    }
+                    let Some(frame) = latest.as_ref() else {
                         continue;
                     };
+                    if slot.is_closed() || stop_c.load(Ordering::Acquire) {
+                        break;
+                    }
+                    last_input = Instant::now();
 
                     if idr_c.swap(false, Ordering::AcqRel) {
                         encoder.request_keyframe();
@@ -1617,7 +1685,7 @@ impl AppController {
                                 seq += 1;
                             }
                             if want_preview && preview_c.load(Ordering::Acquire) {
-                                let (w, h, bgra) = encoder.preview_bgra(&frame);
+                                let (w, h, bgra) = encoder.preview_bgra(frame);
                                 preview_slot.put_bgra(w, h, bgra);
                             }
                         }
@@ -1637,7 +1705,6 @@ impl AppController {
                         fps_win = Instant::now();
                     }
                 }
-                capture.stop();
             })
             .ok();
 
@@ -1694,6 +1761,7 @@ impl AppController {
             audio_stop,
             stop_flag,
             force_idr,
+            relay,
             local_preview,
             subscribers,
             join,
@@ -1764,17 +1832,83 @@ impl AppController {
                 self.viewer_publisher = Some(publisher_id);
                 self.decoder = None;
                 self.video_slot.clear();
-                if let Some(cmd) = &self.net_cmd {
-                    let _ = cmd.try_send(NetCommand::SetActiveViewStream {
-                        stream_id: Some(stream_id),
-                    });
-                    let _ = cmd.try_send(NetCommand::SendControl {
-                        to: publisher_id,
-                        message: ControlMessage::SubscribeStream { stream_id, room_id },
-                    });
+                self.watch_started = Instant::now();
+                self.last_keyframe_req_sent =
+                    self.watch_started - Duration::from_millis(MIN_KEYFRAME_INTERVAL_MS);
+                if let Ok(mut m) = self.metrics.lock() {
+                    m.rx_frames_decoded = 0;
+                    m.decode_failed = false;
+                    m.rx_fps = 0.;
+                }
+                if self.submit(NetCommand::SetActiveViewStream {
+                    stream_id: Some(stream_id),
+                }) && self.submit(NetCommand::SendControl {
+                    to: publisher_id,
+                    message: ControlMessage::SubscribeStream { stream_id, room_id },
+                }) {
+                    self.record(publisher_id, Stage::WatchRequested);
+                } else {
+                    self.record(publisher_id, Stage::QueueFailed);
+                    self.stop_viewing();
+                    self.core.view_phase = ViewPhase::Failed(
+                        "Não foi possível pedir o vídeo. Tente assistir de novo.".into(),
+                    );
                 }
             }
             Err(e) => self.push_toast(format!("Erro ao assistir transmissão: {e}"), true),
+        }
+    }
+
+    fn request_keyframe(&mut self, from: PeerId, stream_id: StreamId) {
+        if self.last_keyframe_req_sent.elapsed() < Duration::from_millis(MIN_KEYFRAME_INTERVAL_MS) {
+            return;
+        }
+        self.last_keyframe_req_sent = Instant::now();
+        if self.submit(NetCommand::SendControl {
+            to: from,
+            message: ControlMessage::KeyframeRequest {
+                stream_id,
+                reason: "aguardando imagem completa".into(),
+            },
+        }) {
+            self.record(from, Stage::KeyframeRequested);
+        }
+    }
+
+    fn check_first_picture(&mut self) {
+        let Some(from) = self.viewer_publisher else {
+            return;
+        };
+        let (ViewPhase::Subscribing(stream_id) | ViewPhase::Buffering(stream_id)) =
+            self.core.view_phase
+        else {
+            return;
+        };
+        let Ok(mut metrics) = self.metrics.lock() else {
+            return;
+        };
+        let decoded = metrics.rx_frames_decoded > 0;
+        let failed = std::mem::take(&mut metrics.decode_failed);
+        drop(metrics);
+        if failed {
+            self.record(from, Stage::DecodeFailed);
+        }
+        if decoded {
+            self.core.view_phase = ViewPhase::Playing(stream_id);
+            self.record(from, Stage::Decoded);
+        } else if self.watch_started.elapsed() >= Duration::from_secs(15) {
+            self.record(from, Stage::VideoTimeout);
+            let message = if self.decoder.is_some() {
+                "O vídeo chegou, mas não abriu."
+            } else {
+                "Nenhuma imagem chegou."
+            };
+            self.stop_viewing();
+            self.core.view_phase = ViewPhase::Failed(format!("{message} Tente assistir de novo."));
+        } else if matches!(self.core.view_phase, ViewPhase::Buffering(_))
+            && self.last_keyframe_req_sent.elapsed() >= Duration::from_secs(2)
+        {
+            self.request_keyframe(from, stream_id);
         }
     }
 
@@ -1834,6 +1968,12 @@ impl AppController {
         if let Some(pub_h) = &self.publisher
             && let Ok(mut g) = pub_h.subscribers.lock()
         {
+            let relay = self
+                .core
+                .local_subscribers
+                .iter()
+                .any(|id| matches!(self.routes.get(id).copied(), Some("Iroh relay" | "Iroh")));
+            pub_h.relay.store(relay, Ordering::Release);
             *g = self
                 .core
                 .local_subscribers
@@ -1887,6 +2027,7 @@ impl AppController {
                 Ordering::Release,
             );
         }
+        self.check_first_picture();
         if self.decoder.is_some() && self.core.currently_viewing_stream().is_none() {
             self.decoder = None;
             if !self.local_preview_enabled {
@@ -2152,28 +2293,14 @@ impl AppController {
                 {
                     return;
                 }
-                if matches!(
-                    self.core.view_phase,
-                    ViewPhase::Subscribing(_) | ViewPhase::Buffering(_)
-                ) {
-                    self.core.view_phase = ViewPhase::Playing(frame.stream_id);
+                if self.decoder.is_none() {
+                    self.record(from, Stage::VideoReceived);
                 }
-
-                if needs_keyframe
-                    && self.last_keyframe_req_sent.elapsed()
-                        >= Duration::from_millis(MIN_KEYFRAME_INTERVAL_MS)
-                {
-                    self.last_keyframe_req_sent = Instant::now();
+                if needs_keyframe || (self.decoder.is_none() && !frame.is_idr) {
                     if let Some(decoder) = &self.decoder {
                         decoder.flush();
                     }
-                    self.send_control(
-                        from,
-                        ControlMessage::KeyframeRequest {
-                            stream_id: frame.stream_id,
-                            reason: "perda de pacote".into(),
-                        },
-                    );
+                    self.request_keyframe(from, frame.stream_id);
                 }
                 self.decoder
                     .get_or_insert_with(|| {
@@ -2242,6 +2369,7 @@ impl AppController {
             NetEvent::RouteChanged { peer_id, transport } => {
                 if let Some(route) = self.routes.get_mut(&peer_id) {
                     *route = transport;
+                    self.sync_publisher_subscribers();
                     self.record(
                         peer_id,
                         match transport {
@@ -2901,6 +3029,7 @@ impl AppController {
             }
             ControlMessage::StreamAnnounce { info } => {
                 if info.publisher_id == from && self.core.present(from, info.room_id) {
+                    self.record(from, Stage::StreamAnnounced);
                     self.core.set_peer_stream(from, Some(info));
                 }
             }
@@ -2921,6 +3050,7 @@ impl AppController {
                     .authorize_viewer_subscribe(from, stream_id, room_id)
                 {
                     Ok(()) => {
+                        self.record(from, Stage::ViewerAccepted);
                         self.sync_publisher_subscribers();
                         if let Some(pub_h) = &self.publisher {
                             pub_h.force_idr.store(true, Ordering::Release);
@@ -2951,10 +3081,17 @@ impl AppController {
                 accepted,
                 reason,
             } => {
-                if self.core.currently_viewing_stream() == Some(stream_id) {
+                if self.viewer_publisher == Some(from)
+                    && self.core.currently_viewing_stream() == Some(stream_id)
+                {
                     if accepted {
-                        self.core.view_phase = ViewPhase::Buffering(stream_id);
+                        self.record(from, Stage::WatchAccepted);
+                        if matches!(self.core.view_phase, ViewPhase::Subscribing(_)) {
+                            self.core.view_phase = ViewPhase::Buffering(stream_id);
+                        }
                     } else {
+                        self.record(from, Stage::WatchRejected);
+                        self.stop_viewing();
                         self.core.view_phase = ViewPhase::Failed(
                             reason.unwrap_or_else(|| "Assinatura recusada".into()),
                         );
@@ -3263,7 +3400,10 @@ mod tests {
         click("Teste");
         click("Convidar amigos");
         for (label, prefix) in [
-            ("Copiar link", InviteToken::LINK_PREFIX),
+            (
+                "Copiar link",
+                "https://gabrielmeurer001.github.io/Sincro/#SINCRO1:",
+            ),
             ("Copiar código", "SINCRO1:"),
         ] {
             let output = click(label);
@@ -3417,6 +3557,147 @@ mod tests {
         guest.shutdown();
         std::fs::remove_dir_all(dir).unwrap();
         assert!(ok, "Os dois perfis não confirmaram presença.");
+    }
+
+    #[test]
+    #[ignore = "usa H.264 do Windows e dois perfis temporários, sem capturar a tela"]
+    fn iroh_watch_decodes_a_static_screen() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let mut viewer = local_app(dir.join("viewer"));
+        let mut host = local_app(dir.join("host"));
+        // Keep both test endpoints on loopback through the adapter refresh timer.
+        viewer.last_adapter_check = Instant::now() + Duration::from_secs(30);
+        host.last_adapter_check = viewer.last_adapter_check;
+        let a = viewer.core.local_peer_id;
+        let b = host.core.local_peer_id;
+        viewer.internet = true;
+        viewer.create_group("Teste", "A");
+        host.join_with_invite(&viewer.invite().unwrap().link().unwrap(), "B");
+        exchange_until(&mut viewer, &mut host, |v, _| {
+            v.pending_applicants.contains_key(&b)
+        });
+        viewer.approve_applicant(b);
+        exchange_until(&mut viewer, &mut host, |v, h| {
+            v.peers
+                .get(&b)
+                .is_some_and(|p| p.status == PeerStatus::Online)
+                && h.peers
+                    .get(&a)
+                    .is_some_and(|p| p.status == PeerStatus::Online)
+        });
+        let room = viewer.core.manifest.as_ref().unwrap().body.fixed_rooms[0].room_id;
+        viewer.join_room(room);
+        host.join_room(room);
+        exchange_until(&mut viewer, &mut host, |v, h| {
+            v.present(b, room) && h.present(a, room)
+        });
+        host.local_preview_enabled = false;
+        host.handle_net_event(NetEvent::RouteChanged {
+            peer_id: a,
+            transport: "Iroh relay",
+        });
+        let slot = sincro_win::LatestFrameSlot::new();
+        slot.put(sincro_win::CapturedFrame {
+            width: 1920,
+            height: 1080,
+            bgra: vec![160; 1920 * 1080 * 4],
+            captured_at: Instant::now(),
+        });
+        let source = CaptureSource {
+            kind: sincro_win::SourceKind::Monitor,
+            handle: 0,
+            name: "Teste".into(),
+            width: 1920,
+            height: 1080,
+            is_primary: false,
+        };
+        host.start_publisher(source, VideoPreset::Fluido, None, move |_| Ok((slot, ())));
+        let stream_id = host.core.active_local_stream().unwrap().stream_id;
+        exchange_until(&mut viewer, &mut host, |v, _| {
+            v.peers[&b].publishing.is_some()
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        viewer.watch_stream(stream_id);
+        for (route, expected) in [("Iroh relay", 480), ("Iroh direto", 1080)] {
+            host.handle_net_event(NetEvent::RouteChanged {
+                peer_id: a,
+                transport: route,
+            });
+            let start = Instant::now();
+            loop {
+                viewer.poll();
+                host.poll();
+                if let Some(image) = viewer.video_slot.take()
+                    && image.size[1] == expected
+                {
+                    assert!(image.pixels[0].r() > 110);
+                    println!(
+                        "{route} simulado, imagem {:?}, {:?}",
+                        image.size,
+                        start.elapsed()
+                    );
+                    break;
+                }
+                assert!(
+                    start.elapsed() < Duration::from_secs(6),
+                    "{} / {}",
+                    host.diagnostics.summary(),
+                    viewer.diagnostics.summary()
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        viewer.poll();
+        assert!(matches!(viewer.core.view_phase, ViewPhase::Playing(_)));
+        assert!(
+            viewer.diagnostics.summary().contains("Imagem decodificada"),
+            "{}",
+            viewer.diagnostics.summary()
+        );
+        host.shutdown();
+        viewer.shutdown();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn missing_idr_does_not_count_as_playback() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let mut viewer = local_app(dir.clone());
+        let from = PeerId::from_public_key(&[7; 32]);
+        let stream_id = uuid::Uuid::new_v4();
+        viewer.viewer_publisher = Some(from);
+        viewer.core.view_phase = ViewPhase::Buffering(stream_id);
+        let (tx, mut rx) = mpsc::channel(4);
+        viewer.net_cmd = Some(tx);
+        viewer.handle_net_event(NetEvent::VideoFrameReceived {
+            from,
+            frame: sincro_protocol::media::ReassembledFrame {
+                stream_id,
+                epoch: 1,
+                frame_seq: 2,
+                capture_pts_us: 0,
+                is_idr: false,
+                data: Bytes::from_static(&[1]),
+            },
+            needs_keyframe: false,
+        });
+        viewer.poll();
+        assert!(matches!(viewer.core.view_phase, ViewPhase::Buffering(_)));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(NetCommand::SendControl {
+                message: ControlMessage::KeyframeRequest { .. },
+                ..
+            })
+        ));
+        viewer.poll();
+        assert!(rx.try_recv().is_err());
+        viewer.watch_started -= Duration::from_secs(16);
+        viewer.poll();
+        assert!(matches!(viewer.core.view_phase, ViewPhase::Failed(_)));
+        assert!(viewer.diagnostics.summary().contains("Sem imagem"));
+        viewer.shutdown();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

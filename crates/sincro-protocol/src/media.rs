@@ -43,7 +43,7 @@ impl MediaFragmentHeader {
         dst.put_u32_le(self.frame_size);
     }
 
-    pub fn parse(buf: &[u8]) -> Result<(Self, &[u8]), ProtocolError> {
+    pub fn parse_header(buf: &[u8]) -> Result<Self, ProtocolError> {
         if buf.len() < MEDIA_HEADER_LEN {
             return Err(ProtocolError::Truncated);
         }
@@ -98,25 +98,27 @@ impl MediaFragmentHeader {
                 "índice de fragmento fora dos limites",
             ));
         }
+        Ok(Self {
+            stream_id,
+            epoch,
+            frame_seq,
+            capture_pts_us,
+            flags,
+            fragment_index,
+            fragment_count,
+            frame_size,
+        })
+    }
+
+    pub fn parse(buf: &[u8]) -> Result<(Self, &[u8]), ProtocolError> {
+        let header = Self::parse_header(buf)?;
         let payload = &buf[MEDIA_HEADER_LEN..];
-        if payload.is_empty() || payload.len() > frame_size as usize {
+        if payload.is_empty() || payload.len() > header.frame_size as usize {
             return Err(ProtocolError::InvalidFragment(
                 "tamanho do fragmento inválido",
             ));
         }
-        Ok((
-            Self {
-                stream_id,
-                epoch,
-                frame_seq,
-                capture_pts_us,
-                flags,
-                fragment_index,
-                fragment_count,
-                frame_size,
-            },
-            payload,
-        ))
+        Ok((header, payload))
     }
 }
 
@@ -519,6 +521,7 @@ mod tests {
         bad.put_u16_le(1);
         bad.put_u32_le(100 * 1024 * 1024);
         bad.put_slice(&[0u8; 10]);
+        assert!(MediaFragmentHeader::parse_header(&bad[..MEDIA_HEADER_LEN]).is_err());
         assert!(reasm.push_datagram(&bad, now).is_err());
 
         // Fuzz short/corrupt buffers.

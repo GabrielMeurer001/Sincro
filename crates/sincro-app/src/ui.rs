@@ -1167,7 +1167,12 @@ impl SincroApp {
     ) {
         let sharing = self.ctrl.core.active_local_stream().is_some();
         let (title, detail) = if let Some(name) = &watching {
-            (format!("Tela de {name}"), "Você está assistindo.".into())
+            let detail = match self.ctrl.core.view_phase {
+                ViewPhase::Subscribing(_) => "Pedindo o vídeo…",
+                ViewPhase::Buffering(_) => "Aguardando a primeira imagem…",
+                _ => "Você está assistindo.",
+            };
+            (format!("Tela de {name}"), detail.into())
         } else if let ViewPhase::Ended(msg) | ViewPhase::Failed(msg) = &self.ctrl.core.view_phase {
             ("A sala está aberta".into(), msg.clone())
         } else if sharing {
@@ -1540,11 +1545,9 @@ impl SincroApp {
                                 button(ui, Look::Soft, Some(Icon::Ticket), "Copiar código", 44.)
                                     .clicked();
                             if link || code {
-                                let value = if link {
-                                    token.link()
-                                } else {
-                                    token.encode_string()
-                                };
+                                let value = token.encode_string().map(|code| if link {
+                                    format!("{}{code}",InviteToken::WEB_LINK)
+                                } else { code });
                                 match value {
                                     Ok(value) => {
                                         ctx.copy_text(value);
@@ -1563,7 +1566,7 @@ impl SincroApp {
                         });
                         ui.add_space(6.);
                         ui.label(muted(
-                            "Seu amigo pode colar qualquer um dos dois em Entrar com convite.",
+                            "O link abre uma página com as opções Abrir no Sincro e Copiar código.",
                             14.,
                         ));
                     });

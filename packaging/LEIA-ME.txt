@@ -11,12 +11,18 @@ Windows 11 x64
    Radmin VPN · instale https://www.radmin-vpn.com/ em cada PC e entre
    na mesma rede. Grupos antigos permanecem nesse modo.
 3. Quem cria o grupo usa Convidar amigos e Copiar link. Mantenha o grupo aberto.
-   Os amigos colam o link ou o código em Entrar com convite. O dono aprova
+   Envie o link em conversa privada. A página oferece Abrir no Sincro e
+   Copiar código. Também dá para colar o código em Entrar com convite sem
+   abrir a página. Na 0.4.1, esse campo aceita o link HTTPS. O dono aprova
    cada novo membro. Confira a identificação do dono e o modo antes de entrar.
    Para abrir links sincro:// diretamente, use Configurações > Perfil >
    Ativar links no Windows. A entrada só ocorre depois da confirmação.
 4. Entrem na mesma sala. Uma pessoa escolhe Compartilhar tela e confirma a fonte.
-   Os outros clicam para assistir.
+   Os outros clicam para assistir. Atualizem ambos para a 0.4.1 para usar
+   o canal confiável de vídeo no Iroh. Se algum espectador estiver usando o
+   retransmissor, a qualidade diminui para até 480p a 10 quadros por segundo.
+   Se faltar imagem por 15 segundos, tente assistir novamente e consulte
+   Configurações > Diagnóstico > Ver relatório.
 5. Para mudar de grupo, clique no ícone da casa e escolha um dos grupos salvos.
    Para mudar de conexão, use Configurações > Rede dentro do grupo.
    Salvar a alteração encerra a transmissão. Envie um novo convite.

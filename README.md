@@ -12,7 +12,7 @@
 
 ![Sala Jogos com a lista de amigos, a sala ativa em verde e o botão Compartilhar tela no canto inferior direito](media/sala.png)
 
-## Conexão na 0.4.0
+## Conexão na 0.4.1
 
 Ao criar um grupo, escolha como os amigos vão se conectar. Para alterar a escolha em um grupo salvo, abra **Configurações → Rede**, escolha o modo e clique em **Salvar**. Isso encerra a transmissão atual. O dono pode enviar um novo convite para todos adotarem o mesmo modo. O grupo, os membros e as salas são preservados.
 
@@ -23,17 +23,23 @@ Ao criar um grupo, escolha como os amigos vão se conectar. Para alterar a escol
 
 No modo Internet, o Sincro usa um [retransmissor público da n0](https://docs.rs/iroh/latest/iroh/) para encontrar o outro PC e tenta uma rota direta. A sessão pode continuar pelo retransmissor com criptografia de ponta a ponta. Esse serviço pode observar dados de conexão, como IP, identificador de rede e volume de tráfego. O encontro inicial depende da disponibilidade desse retransmissor. Capacidade e latência variam por rota. O modo VPN não usa esse serviço.
 
-### Quando alguém aparece offline
+Atualize os dois computadores para a **0.4.1** para usar o canal confiável de vídeo do Iroh. Enquanto algum espectador depender do retransmissor, a transmissão compartilhada usa até 480p e 10 quadros por segundo, com alvo de 320 kbit/s. A qualidade escolhida volta quando todos os espectadores usam conexão direta. A capacidade disponível no retransmissor pode variar.
+
+### Quando alguém aparece offline ou o vídeo não abre
 
 Abra **Ver diagnóstico** no pedido de entrada ou **Configurações → Diagnóstico**. Confira a última etapa da conexão, a rota de cada amigo conectado e a latência, quando disponível. O Windows pode mostrar uma regra de firewall aplicável mesmo que outra restrição impeça a conexão. O Sincro apenas consulta as regras.
 
+Se a primeira imagem não chegar, o Sincro pede outro quadro completo. Após 15 segundos, ele libera o botão de assistir novamente. O relatório mostra o anúncio da transmissão, o pedido para assistir, a confirmação, a chegada de vídeo e a primeira imagem decodificada quando essas etapas ocorrem.
+
 Em **Ver relatório**, revise o resumo das últimas oito tentativas em até 15 minutos. Use **Copiar** para colar numa conversa privada ou **Salvar na pasta de registros** para gerar um JSON. Os relatórios não são enviados automaticamente. O código temporário de um convite de internet ajuda a comparar os dois lados quando o pedido chega ao dono. Guarde os arquivos de identidade e os logs completos no seu PC.
 
-## Convites e grupos na 0.3.4
+## Convites e grupos
 
 Dentro do grupo, abra **Convidar amigos** e escolha **Copiar link** ou **Copiar código**. Os dois funcionam em **Entrar com convite**. O Sincro mostra quando o dono recebe o pedido. Quem já tem aprovação pode usar um convite atualizado para reconectar sem repetir a aprovação.
 
-Para abrir links diretamente, use **Configurações → Perfil → Ativar links no Windows**. Essa opção associa `sincro://` ao executável atual na sua conta. Se mover o programa, ative de novo. O link abre a confirmação de entrada. Se o aplicativo de mensagens não reconhecer o link, copie o texto inteiro e cole no Sincro.
+**Copiar link** gera um endereço HTTPS para enviar em conversa privada. A página de convite no GitHub Pages oferece **Abrir no Sincro** e **Copiar código**. O código fica no fragmento depois de `#`. A página o lê localmente e o navegador não envia esse trecho ao servidor da página. Quem recebe o link completo pode ler os dados do convite, inclusive o endereço da VPN para grupos nesse modo. Compartilhe só com as pessoas que deseja convidar.
+
+Para usar **Abrir no Sincro**, ative **Configurações → Perfil → Ativar links no Windows** no PC que vai receber o convite. Isso associa `sincro://` ao executável atual na sua conta. Se mover o programa, ative de novo. O link abre a confirmação de entrada. Você também pode colar o link na versão 0.4.1 ou usar o código sem abrir o navegador. Convites antigos continuam funcionando.
 
 Em **Seus grupos**, a lixeira permite [apagar uma cópia ou encerrar um grupo](#apagar-um-grupo).
 

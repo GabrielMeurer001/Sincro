@@ -4717,7 +4717,7 @@ dependencies = [
 
 [[package]]
 name = "sincro-app"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "bytes",
  "ed25519-dalek 2.2.0",
@@ -4741,7 +4741,7 @@ dependencies = [
 
 [[package]]
 name = "sincro-core"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek 2.2.0",
@@ -4758,7 +4758,7 @@ dependencies = [
 
 [[package]]
 name = "sincro-net"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "bytes",
  "ed25519-dalek 2.2.0",
@@ -4778,7 +4778,7 @@ dependencies = [
 
 [[package]]
 name = "sincro-protocol"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -4793,7 +4793,7 @@ dependencies = [
 
 [[package]]
 name = "sincro-win"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "bytes",
  "fast_image_resize",

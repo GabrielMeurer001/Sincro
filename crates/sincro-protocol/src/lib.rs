@@ -13,7 +13,8 @@ use thiserror::Error;
 use uuid::Uuid;
 
 pub const PROTOCOL_MAJOR: u16 = 1;
-pub const PROTOCOL_MINOR: u16 = 3;
+pub const PROTOCOL_MINOR: u16 = 4;
+pub const IROH_VIDEO_MINOR: u16 = 4;
 pub const INVITE_RECEIPT_MINOR: u16 = 3;
 pub const OPUS_MINOR: u16 = 2;
 pub const OPUS_PACKET_BYTES: usize = 320;
@@ -368,6 +369,7 @@ pub struct InviteToken {
 impl InviteToken {
     pub const LINK_PREFIX: &'static str = "sincro://entrar/";
 
+    pub const WEB_LINK: &'static str = "https://gabrielmeurer001.github.io/Sincro/#";
     pub const INTERNET_LINK: &'static str = "sincro://internet/";
 
     pub fn link(&self) -> Result<String, ProtocolError> {
@@ -400,7 +402,8 @@ impl InviteToken {
     }
 
     pub fn decode_string(input: &str) -> Result<Self, ProtocolError> {
-        let trimmed = input.trim();
+        let input = input.trim();
+        let trimmed = input.strip_prefix(Self::WEB_LINK).unwrap_or(input);
         let (internet, b64) = if let Some(s) = trimmed
             .strip_prefix("SINCRO2:")
             .or_else(|| trimmed.strip_prefix(Self::INTERNET_LINK))
@@ -560,6 +563,12 @@ mod tests {
         let link = direct.link().unwrap();
         assert!(link.starts_with(InviteToken::INTERNET_LINK));
         assert_eq!(InviteToken::decode_string(&link).unwrap(), direct);
+        let web = format!(
+            "https://gabrielmeurer001.github.io/Sincro/#{}",
+            direct.encode_string().unwrap()
+        );
+        assert_eq!(InviteToken::decode_string(&web).unwrap(), direct);
+        assert!(InviteToken::decode_string(&web.replace("github.io", "example.org")).is_err());
         assert!(InviteToken::decode_string(&link.replace("internet", "entrar")).is_err());
         assert!(InviteToken::decode_string("INVALID:abc").is_err());
         assert!(InviteToken::decode_string(&format!("SINCRO1:{}", "A".repeat(3000))).is_err());

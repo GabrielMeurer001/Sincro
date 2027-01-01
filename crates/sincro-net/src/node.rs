@@ -13,13 +13,14 @@ use sincro_protocol::control::{
 };
 use sincro_protocol::discovery::{DISCOVERY_PACKET_LEN, DiscoveryAnnouncement};
 use sincro_protocol::media::{
-    FLAG_HAS_SPS_PPS, FLAG_IDR, FrameReassembler, ReassembledFrame, fragment_access_unit,
+    FLAG_HAS_SPS_PPS, FLAG_IDR, FrameReassembler, MEDIA_HEADER_LEN, MediaFragmentHeader,
+    ReassembledFrame, fragment_access_unit,
 };
 use sincro_protocol::{GroupId, MAX_ACCESS_UNIT_BYTES, PeerId, StreamId};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -781,11 +782,28 @@ async fn handle_quic_connection(conn: Quic, is_outbound: bool, sessions: Session
 
     let route_task = conn.watch_route(transport, remote_peer_id, event_tx.clone());
 
-    // Video datagram writer task (fragmented to connection.max_datagram_size()).
+    // Iroh peers on protocol 1.4 use a separate ordered stream so one missing fragment cannot erase the IDR.
+    let reliable_video = Arc::new(AtomicBool::new(false));
+    let reliable = reliable_video.clone();
     let conn_v = conn.clone();
     let video_writer_task = tokio::spawn(async move {
+        let mut video = None;
         while let Some(pkt) = video_rx.recv().await {
-            let mtu = conn_v.max_datagram_size().unwrap_or(1150).min(1200);
+            if let Quic::Internet(c) = &conn_v
+                && video.is_none()
+                && reliable.load(Ordering::Acquire)
+            {
+                let Ok(stream) = c.open_uni().await else {
+                    break;
+                };
+                let _ = stream.set_priority(-1);
+                video = Some(stream);
+            }
+            let mtu = if video.is_some() {
+                MAX_ACCESS_UNIT_BYTES + MEDIA_HEADER_LEN
+            } else {
+                conn_v.max_datagram_size().unwrap_or(1150).min(1200)
+            };
             if let Ok(frags) = fragment_access_unit(
                 pkt.stream_id,
                 pkt.epoch,
@@ -796,7 +814,11 @@ async fn handle_quic_connection(conn: Quic, is_outbound: bool, sessions: Session
                 mtu,
             ) {
                 for frag in frags {
-                    if !conn_v.send_datagram(frag) {
+                    if let Some(stream) = video.as_mut() {
+                        if stream.write_all(&frag).await.is_err() {
+                            return;
+                        }
+                    } else if !conn_v.send_datagram(frag) {
                         break;
                     }
                 }
@@ -804,18 +826,59 @@ async fn handle_quic_connection(conn: Quic, is_outbound: bool, sessions: Session
         }
     });
 
-    // Video datagram reader task.
+    // Keep accepting datagrams from older peers until the first video stream opens.
     let conn_d = conn.clone();
     let reasm_d = active_reassembler.clone();
     let ev_d = event_tx.clone();
     let media_trust = trust.clone();
-    let dgram_reader_task = tokio::spawn(async move {
-        while let Some(dgram) = conn_d.read_datagram().await {
+    let video_reader_task = tokio::spawn(async move {
+        let mut video: Option<iroh::endpoint::RecvStream> = None;
+        loop {
+            let dgram = if let Some(stream) = &mut video {
+                let mut header = [0; MEDIA_HEADER_LEN];
+                if stream.read_exact(&mut header).await.is_err()
+                    || !media_trust.is_approved(&remote_pubkey)
+                {
+                    return;
+                }
+                let Ok(meta) = MediaFragmentHeader::parse_header(&header) else {
+                    return;
+                };
+                if meta.fragment_count != 1 {
+                    return;
+                }
+                let mut packet = vec![0; MEDIA_HEADER_LEN + meta.frame_size as usize];
+                packet[..MEDIA_HEADER_LEN].copy_from_slice(&header);
+                if stream
+                    .read_exact(&mut packet[MEDIA_HEADER_LEN..])
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                Bytes::from(packet)
+            } else if let Quic::Internet(c) = &conn_d {
+                tokio::select! {
+                    result = c.accept_uni() => {
+                        let Ok(stream) = result else { return };
+                        video = Some(stream);
+                        continue;
+                    }
+                    result = c.read_datagram() => {
+                        let Ok(packet) = result else { return };
+                        packet
+                    }
+                }
+            } else {
+                let Some(packet) = conn_d.read_datagram().await else {
+                    return;
+                };
+                packet
+            };
             if !media_trust.is_approved(&remote_pubkey) {
                 continue;
             }
-            let mut guard = reasm_d.lock().await;
-            if let Some(reasm) = guard.as_mut()
+            if let Some(reasm) = reasm_d.lock().await.as_mut()
                 && let Ok(outcome) = reasm.push_datagram(&dgram, Instant::now())
                 && let Some(frame) = outcome.completed
             {
@@ -879,12 +942,17 @@ async fn handle_quic_connection(conn: Quic, is_outbound: bool, sessions: Session
                         _ => break "controle não autorizado antes da aprovação".into(),
                     }
                 }
+                let minor = u16::from_le_bytes([hdr[6], hdr[7]]);
+                reliable_video.store(
+                    minor >= sincro_protocol::IROH_VIDEO_MINOR,
+                    Ordering::Release,
+                );
                 if event_tx
                     .send(NetEvent::ControlReceived {
                         from: remote_peer_id,
                         from_public_key: remote_pubkey,
                         remote_ip: remote_addr.ip(),
-                        protocol_minor: u16::from_le_bytes([hdr[6], hdr[7]]),
+                        protocol_minor: minor,
                         message: env.message,
                     })
                     .await
@@ -902,7 +970,7 @@ async fn handle_quic_connection(conn: Quic, is_outbound: bool, sessions: Session
     }
     writer_task.abort();
     video_writer_task.abort();
-    dgram_reader_task.abort();
+    video_reader_task.abort();
     finish_session(
         &peers,
         remote_peer_id,
@@ -1424,7 +1492,7 @@ mod tests {
             matches!(tokio::time::timeout(Duration::from_secs(2),node_a.recv_event()).await.unwrap(),Some(NetEvent::ControlReceived{from_public_key,message:ControlMessage::MemberInvite{..},..}) if from_public_key==pub_b)
         );
 
-        // Send fragmented H.264 AU via QUIC datagrams from A to B.
+        // A large Iroh IDR exceeds the datagram send buffer. VPN still uses fragments.
         let stream_id = uuid::Uuid::new_v4();
         node_b
             .send_command(NetCommand::SetActiveViewStream {
@@ -1434,7 +1502,10 @@ mod tests {
             .unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
 
-        let fake_au = Arc::new(Bytes::from(vec![0x5Au8; 24_000]));
+        let fake_au = Arc::new(Bytes::from(vec![
+            0x5Au8;
+            if internet { 2_000_000 } else { 24_000 }
+        ]));
         node_a
             .send_command(NetCommand::FanoutVideo {
                 viewers: vec![node_b.local_peer_id],
@@ -1456,7 +1527,7 @@ mod tests {
         match received {
             NetEvent::VideoFrameReceived { frame, .. } => {
                 assert!(frame.is_idr);
-                assert_eq!(frame.data.len(), 24_000);
+                assert!(frame.data == *fake_au);
             }
             other => panic!("esperava VideoFrameReceived, veio {other:?}"),
         }

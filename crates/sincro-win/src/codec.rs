@@ -211,6 +211,7 @@ mod imp {
         name: String,
         is_hardware: bool,
         preset: VideoPreset,
+        relay: bool,
         target_size: Option<(u32, u32)>,
         provides_samples: bool,
         output_size: u32,
@@ -275,6 +276,7 @@ mod imp {
                             name,
                             is_hardware: is_hw,
                             preset,
+                            relay: false,
                             target_size: None,
                             provides_samples: true,
                             output_size: 256 * 1024,
@@ -351,6 +353,20 @@ mod imp {
             self.is_hardware
         }
 
+        pub fn for_relay() -> Result<Self, String> {
+            let mut encoder = Self::new(VideoPreset::Economico, true)?;
+            encoder.relay = true;
+            Ok(encoder)
+        }
+
+        fn fps(&self) -> u32 {
+            if self.relay {
+                10
+            } else {
+                self.preset.target_fps()
+            }
+        }
+
         pub fn request_keyframe(&mut self) {
             self.force_idr = true;
         }
@@ -368,9 +384,15 @@ mod imp {
         }
 
         fn configure(&mut self, width: u32, height: u32) -> Result<(), String> {
-            let fps = self.preset.target_fps();
-            let bitrate = self.preset.target_bitrate_bps();
-            let max_bitrate = self.preset.max_bitrate_bps();
+            let fps = self.fps();
+            let (bitrate, max_bitrate) = if self.relay {
+                (320_000, 480_000)
+            } else {
+                (
+                    self.preset.target_bitrate_bps(),
+                    self.preset.max_bitrate_bps(),
+                )
+            };
 
             // Rate control before output media type helps NVIDIA/AMD drivers honor VBR cleanly.
             let modes = [
@@ -527,7 +549,7 @@ mod imp {
                 let hns = (elapsed.as_nanos() / 100) as i64;
                 sample.SetSampleTime(hns).map_err(|e| e.to_string())?;
                 sample
-                    .SetSampleDuration(HNS_PER_SEC / i64::from(self.preset.target_fps().max(1)))
+                    .SetSampleDuration(HNS_PER_SEC / i64::from(self.fps().max(1)))
                     .map_err(|e| e.to_string())?;
                 Ok(sample)
             }
@@ -590,11 +612,7 @@ mod imp {
                 self.configure(dst_w, dst_h)?;
             }
 
-            if self.force_idr
-                || self
-                    .frame_index
-                    .is_multiple_of((self.preset.target_fps() * 2) as u64)
-            {
+            if self.force_idr || self.frame_index.is_multiple_of((self.fps() * 2) as u64) {
                 let _ =
                     self.try_set_codec_api(&CODECAPI_AVEncVideoForceKeyFrame, VARIANT::from(1u32));
                 self.force_idr = false;
@@ -1221,6 +1239,9 @@ impl H264Encoder {
     }
     pub fn is_hardware(&self) -> bool {
         false
+    }
+    pub fn for_relay() -> Result<Self, String> {
+        Self::new(VideoPreset::Economico, true)
     }
     pub fn request_keyframe(&mut self) {}
     pub fn cached_sps_pps(&self) -> &[u8] {

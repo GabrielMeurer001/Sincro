@@ -46,6 +46,16 @@ pub enum Stage {
     Online,
     Timeout,
     Unreachable,
+    StreamAnnounced,
+    WatchRequested,
+    ViewerAccepted,
+    WatchAccepted,
+    WatchRejected,
+    VideoReceived,
+    KeyframeRequested,
+    Decoded,
+    DecodeFailed,
+    VideoTimeout,
     Disconnected,
 }
 
@@ -84,6 +94,16 @@ impl Stage {
             Self::Online => "Presença confirmada",
             Self::Timeout => "Tempo de espera esgotado",
             Self::Unreachable => "Sem conexão com o outro computador",
+            Self::StreamAnnounced => "Transmissão anunciada",
+            Self::WatchRequested => "Pedido para assistir enviado",
+            Self::ViewerAccepted => "Espectador autorizado",
+            Self::WatchAccepted => "Pedido para assistir confirmado",
+            Self::WatchRejected => "Pedido para assistir recusado",
+            Self::VideoReceived => "Primeiro quadro recebido",
+            Self::KeyframeRequested => "Solicitada imagem completa",
+            Self::Decoded => "Imagem decodificada",
+            Self::DecodeFailed => "Falha ao decodificar vídeo",
+            Self::VideoTimeout => "Sem imagem após 15 segundos",
             Self::Disconnected => "Conexão encerrada",
         }
     }
