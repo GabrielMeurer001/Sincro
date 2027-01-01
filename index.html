@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="pt-BR">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; script-src 'self'; base-uri 'none'; form-action 'none'">
+<title>Convite para um grupo do Sincro</title>
+<style>
+* { box-sizing:border-box }
+body { margin:0; background:#100d17; color:#fffaf2; font:1rem/1.5 system-ui,sans-serif; display:grid; place-items:center; min-height:100svh }
+main { text-align:center; max-width:31rem; padding:2rem 1.25rem }
+img { width:74%; height:auto }
+h1 { font-size:clamp(1.8rem,6vw,2.35rem); line-height:1.12; letter-spacing:-.04em; margin:1.5rem 0 .75rem }
+p { color:#cdc4dd; margin:.75rem 0 1.5rem }
+a { color:#cebbff; text-underline-offset:.22em }
+#open,button { display:block; width:100%; padding:.85rem; border:0; border-radius:1rem; text-decoration:none; background:#c7afff; color:#1c1230; font:inherit; font-weight:650; cursor:pointer }
+button { background:#302842; color:#fffaf2; margin-top:.75rem }
+:is(#open,button):hover { filter:brightness(1.12) }
+:focus-visible { outline:3px solid #ffb799; outline-offset:3px }
+#status { font-size:.94rem; margin:1rem 0 2rem }
+input { width:100%; padding:.65rem; margin-top:.6rem }
+</style>
+<main>
+  <img src="convite.png" alt="" width="762" height="300">
+  <h1>Convite para o Sincro</h1>
+  <p id="missing">Abra o link completo que seu amigo enviou ou cole o código em <b>Entrar com convite</b> no Sincro.</p>
+  <section id="actions" hidden>
+    <p>Confira o grupo no aplicativo antes de entrar. Sua tela só será compartilhada se você escolher transmitir.</p>
+    <a id="open">Abrir no Sincro</a>
+    <button id="copy">Copiar código</button>
+    <input id="manual" readonly hidden aria-label="Código do convite">
+    <p id="status" role="status"></p>
+  </section>
+  <a href="https://github.com/GabrielMeurer001/Sincro/releases/latest">Baixar o Sincro para Windows</a>
+</main>
+<script src="convite.js"></script>
+</html>
