@@ -190,6 +190,11 @@ pub enum ControlMessage {
     InviteReceived {
         group_id: GroupId,
     },
+    // Only sent on Iroh sessions. Older VPN peers never receive this variant.
+    InviteContext {
+        reference: uuid::Uuid,
+        issued: u64,
+    },
 }
 
 pub fn encode_control_frame(env: &ControlEnvelope) -> Result<Vec<u8>, ProtocolError> {

@@ -8,7 +8,7 @@ use egui::{
     Align, Color32, Frame, Label, Layout, Margin, RichText, ScrollArea, Stroke, Vec2, vec2,
 };
 use sincro_core::{AppPhase, AppSettings, PeerStatus, ViewPhase};
-use sincro_protocol::{InviteToken, PeerId, RoomId, RoomKind, VideoPreset};
+use sincro_protocol::{InviteRoute, InviteToken, PeerId, RoomId, RoomKind, VideoPreset};
 use sincro_win::{SourceKind, VpnState};
 use std::time::Duration;
 
@@ -74,6 +74,9 @@ pub struct SincroApp {
     audio_app: Option<sincro_win::audio::Application>,
     search_app: String,
     radmin_path_input: String,
+    new_internet: bool,
+    edit_internet: bool,
+    report: Option<crate::diagnostics::Report>,
 }
 
 impl SincroApp {
@@ -122,6 +125,9 @@ impl SincroApp {
             audio_app: None,
             search_app: String::new(),
             radmin_path_input,
+            new_internet: false,
+            edit_internet: false,
+            report: None,
         }
     }
 
@@ -144,6 +150,8 @@ impl SincroApp {
     fn open_settings(&mut self, tab: Tab) {
         self.settings_before = Some(self.ctrl.settings.clone());
         self.settings_tab = tab;
+        self.edit_internet = self.ctrl.internet;
+        self.report = None;
     }
 
     fn go_home(&mut self) {
@@ -195,7 +203,7 @@ impl SincroApp {
                         }
                     }
                     ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
-                        let warn = !self.vpn_ready();
+                        let warn = in_group && !self.ctrl.network_started();
                         if style::rail_item(ui, Icon::Gear, "Configurações", false, warn).clicked()
                         {
                             self.open_settings(Tab::Profile);
@@ -206,15 +214,24 @@ impl SincroApp {
     }
 
     fn vpn_status(&mut self, ui: &mut egui::Ui) {
-        let (label, color) = if self.vpn_ready() {
-            ("•  VPN ativa", style::MINT)
-        } else {
-            ("•  Verificar VPN", style::WARN)
-        };
+        let (label, color) =
+            if self.ctrl.core.manifest.is_none() && self.ctrl.pending_invite_sent.is_none() {
+                ("Rede", style::MUTED)
+            } else if self.ctrl.internet {
+                if self.ctrl.network_started() {
+                    ("•  Internet", style::MINT)
+                } else {
+                    ("•  Sem rede", style::WARN)
+                }
+            } else if self.vpn_ready() && self.ctrl.network_started() {
+                ("•  VPN ativa", style::MINT)
+            } else {
+                ("•  Verificar VPN", style::WARN)
+            };
         let text = strong(label, 14.5).color(color);
         if ui
             .add(egui::Button::new(text).frame(false))
-            .on_hover_text(self.ctrl.vpn_state.label_pt())
+            .on_hover_text(self.ctrl.network_status())
             .clicked()
         {
             self.ctrl.refresh_vpn();
@@ -252,11 +269,7 @@ impl SincroApp {
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let text = if self.ctrl.active_adapter.is_some() {
-                            "Você só transmite depois de escolher e confirmar uma tela."
-                        } else {
-                            "Abra o Radmin VPN para se conectar aos amigos."
-                        };
+                        let text = "Conecte pela internet ou VPN. A captura só começa com sua confirmação.";
                         ui.add(Label::new(muted(text, 14.5)).truncate());
                     });
                 });
@@ -297,12 +310,18 @@ impl SincroApp {
             let status = self.ctrl.join_status;
             info(ui, style::LILAC, |ui| {
                 ui.add(Label::new(strong(&group, 17.)).truncate());
-                ui.label(muted(match status {
-                    JoinStatus::Connecting => "Conectando ao PC do dono…",
-                    JoinStatus::Sent => "Pedido enviado. Aguardando confirmação de recebimento…",
-                    JoinStatus::Received => "O dono recebeu o pedido. Aguarde a aprovação.",
-                    JoinStatus::Failed => "Sem confirmação. Peça ao dono para abrir este grupo. Confiram a rede do Radmin e a permissão do Sincro no firewall.",
-                }, 15.));
+                ui.label(muted(
+                    match status {
+                        JoinStatus::Connecting => "Conectando ao PC do dono…",
+                        JoinStatus::Queued => "Conexão aberta. Pedido na fila de envio…",
+                        JoinStatus::Sent => {
+                            "Pedido enviado. Aguardando confirmação de recebimento…"
+                        }
+                        JoinStatus::Received => "O dono recebeu o pedido. Aguarde a aprovação.",
+                        JoinStatus::Failed => self.ctrl.join_error,
+                    },
+                    15.,
+                ));
                 ui.horizontal_wrapped(|ui| {
                     if status == JoinStatus::Failed
                         && button(
@@ -315,6 +334,9 @@ impl SincroApp {
                         .clicked()
                     {
                         self.ctrl.retry_join();
+                    }
+                    if button(ui, Look::Soft, None, "Ver diagnóstico", 40.).clicked() {
+                        self.open_settings(Tab::Diagnostics);
                     }
                     if button(ui, Look::Soft, None, "Cancelar pedido", 40.).clicked() {
                         self.ctrl.home();
@@ -347,6 +369,17 @@ impl SincroApp {
             };
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.;
+                let mode = if self
+                    .ctrl
+                    .settings
+                    .internet_groups
+                    .contains(&group.body.group_id)
+                {
+                    "Internet"
+                } else {
+                    "VPN"
+                };
+                let members = format!("{members} · {mode}");
                 ui.allocate_ui(vec2(ui.available_width() - 48., 88.), |ui| {
                     if style::line(ui, Lead::Face(face), &group.body.group_name, &members).clicked()
                     {
@@ -409,7 +442,7 @@ impl SincroApp {
                 check(ui, &mut everyone, "Encerrar o grupo para todos os membros");
             }
             let warning = if everyone {
-                "Esta ação é definitiva. O grupo sairá dos outros PCs quando se reconectarem pela VPN. Mantenha o Sincro aberto para entregar o aviso."
+                "Esta ação é definitiva. O grupo sairá dos outros PCs quando se reconectarem no mesmo modo. Mantenha o Sincro aberto para entregar o aviso."
             } else if owner {
                 "Os outros PCs mantêm suas cópias. Você perderá a administração deste grupo neste PC."
             } else {
@@ -458,6 +491,9 @@ impl SincroApp {
                 row(ui, "Seu apelido", "", |ui| {
                     ui.add(field(&mut self.onboarding_nick, "Ex.: Gabriel"));
                     ui.label(muted("É assim que seus amigos vão ver você.", 14.));
+                });
+                row(ui, "Conexão", "", |ui| {
+                    network_choice(ui, &mut self.new_internet)
                 });
                 row(ui, "Salas prontas", "", |ui| {
                     ui.horizontal_wrapped(|ui| {
@@ -508,7 +544,10 @@ impl SincroApp {
                             ui.label(muted("Identificação do dono", 14.));
                             let code = RichText::new(invite.owner_id.fingerprint());
                             ui.label(code.monospace().size(13.).color(style::WARN));
-                            let address = format!("Endereço na VPN: {}", invite.bootstrap_addr);
+                            let address = match invite.route {
+                                InviteRoute::Vpn {addr,..} => format!("Endereço na VPN: {addr}"),
+                                InviteRoute::Iroh {..} => "Internet via Iroh. Ao entrar, você usa o serviço de encontro da n0, que também pode retransmitir dados criptografados.".into(),
+                            };
                             ui.label(muted(address, 13.));
                         });
                     });
@@ -530,7 +569,9 @@ impl SincroApp {
             Reply::Confirm if entry == Entry::Create => {
                 let group = self.onboarding_group_name.clone();
                 let nick = self.onboarding_nick.clone();
+                self.ctrl.internet = self.new_internet;
                 self.ctrl.create_group(&group, &nick);
+                self.new_internet = false;
                 if self.ctrl.core.manifest.is_some() {
                     self.entry = None;
                 }
@@ -1481,7 +1522,7 @@ impl SincroApp {
                     info(ui, style::LILAC, |ui| {
                         ui.label(strong(&token.group_name, 19.));
                         ui.label(muted(
-                            "O dono precisa estar neste grupo para aprovar novos pedidos.",
+                            if self.ctrl.internet { "Internet via Iroh · requer Sincro 0.4.0 ou posterior. O dono precisa estar neste grupo." } else { "Convite VPN · o dono precisa estar neste grupo para aprovar novos pedidos." },
                             14.,
                         ));
                         ui.add_space(8.);
@@ -1626,6 +1667,7 @@ impl SincroApp {
                 if let Some(mut before) = self.settings_before.take() {
                     // A escolha de adaptador é aplicada e salva na hora do clique.
                     let now = &self.ctrl.settings;
+                    before.internet_groups = now.internet_groups.clone();
                     before.selected_adapter_name = now.selected_adapter_name.clone();
                     before.selected_adapter_ip = now.selected_adapter_ip.clone();
                     self.radmin_path_input = before.radmin_custom_path.clone().unwrap_or_default();
@@ -1637,6 +1679,7 @@ impl SincroApp {
                 self.ctrl.settings.radmin_custom_path =
                     (!path.is_empty()).then(|| path.to_string());
                 self.ctrl.save_settings();
+                self.ctrl.switch_network(self.edit_internet);
                 self.onboarding_nick = self.ctrl.core.local_nickname.clone();
                 self.ctrl.refresh_vpn();
                 self.settings_before = None;
@@ -1714,6 +1757,26 @@ impl SincroApp {
     }
 
     fn network_settings(&mut self, ui: &mut egui::Ui) {
+        if self.ctrl.core.manifest.is_some() {
+            row(ui, "Este grupo", "", |ui| {
+                network_choice(ui, &mut self.edit_internet);
+                if self.edit_internet != self.ctrl.internet {
+                    ui.label(muted("Salvar interrompe a transmissão. Os amigos precisam escolher o mesmo modo ou usar um novo convite.",14.).color(style::WARN));
+                }
+            });
+            if self.edit_internet {
+                return;
+            }
+        } else {
+            ui.label(muted(
+                "Escolha o modo ao criar um grupo ou ao confirmar um convite.",
+                14.,
+            ));
+        }
+        if self.ctrl.pending_invite_sent.is_some() && self.ctrl.internet {
+            ui.label(muted(self.ctrl.network_status(), 14.));
+            return;
+        }
         row(ui, "Radmin VPN", "", |ui| {
             let color = if self.vpn_ready() {
                 style::MINT
@@ -1803,6 +1866,78 @@ impl SincroApp {
     }
 
     fn diagnostics(&mut self, ui: &mut egui::Ui) {
+        row(ui, "Saúde da conexão", "", |ui| {
+            ui.label(strong(self.ctrl.network_status(), 15.));
+            if !self.ctrl.internet {
+                ui.label(muted(self.ctrl.vpn_state.label_pt(), 14.));
+            }
+            for (id, route) in &self.ctrl.routes {
+                if let Some(peer) = self.ctrl.core.peers.get(id) {
+                    let status = if peer.status == PeerStatus::Online {
+                        "online"
+                    } else {
+                        "aguardando presença"
+                    };
+                    let rtt = peer
+                        .rtt_ms
+                        .map_or(String::new(), |ms| format!(" · {ms} ms"));
+                    ui.label(muted(
+                        format!("{} · {status} · {route}{rtt}", peer.nickname),
+                        14.,
+                    ));
+                }
+            }
+            ui.label(muted(self.ctrl.diagnostics.summary(), 14.));
+            if !self.ctrl.internet && self.ctrl.active_adapter.is_some() {
+                if self.ctrl.firewall_check.is_some() {
+                    ui.label(muted("Consultando as regras do Windows…", 14.));
+                } else if button(ui, Look::Soft, None, "Verificar firewall", 36.).clicked() {
+                    self.ctrl.check_firewall();
+                    self.report = None;
+                }
+                if let Some(result) = &self.ctrl.diagnostics.firewall {
+                    ui.label(muted(result, 14.));
+                }
+            }
+        });
+        row(ui, "Relatório local", "Últimos 15 minutos", |ui| {
+            ui.label(muted(
+                "Sem nomes, IPs, chaves ou conteúdo da tela. Você escolhe com quem compartilhar.",
+                14.,
+            ));
+            if button(ui, Look::Soft, None, "Ver relatório", 36.).clicked() {
+                self.report = self.ctrl.diagnostics.preview();
+                if self.report.is_none() {
+                    self.ctrl.push_toast("Nenhuma tentativa recente.", false);
+                }
+            }
+            if let Some(report) = &self.report {
+                ScrollArea::vertical()
+                    .id_salt("report")
+                    .max_height(130.)
+                    .show(ui, |ui| {
+                        ui.monospace(report.as_str());
+                    });
+                ui.horizontal_wrapped(|ui| {
+                    if button(ui, Look::Soft, Some(Icon::Copy), "Copiar", 36.).clicked() {
+                        ui.ctx().copy_text(report.as_str().to_owned());
+                        self.ctrl.push_toast("Relatório copiado.", false);
+                    }
+                    if button(ui, Look::Soft, None, "Salvar na pasta de registros", 36.).clicked() {
+                        match self.ctrl.diagnostics.export(report, &self.ctrl.logs_dir()) {
+                            Ok(_) => self.ctrl.push_toast(
+                                "Relatório salvo. Use Abrir pasta em Registros.",
+                                false,
+                            ),
+                            Err(e) => self
+                                .ctrl
+                                .push_toast(format!("Não foi possível salvar. {e}"), true),
+                        }
+                    }
+                });
+            }
+        });
+
         let devices = |list: &[sincro_win::MftDescriptor]| {
             list.iter()
                 .map(|d| format!("{} ({})", d.name, if d.is_hardware { "HW" } else { "SW" }))
@@ -2002,6 +2137,18 @@ fn quality(ui: &mut egui::Ui, value: &mut VideoPreset) {
             }
         }
     });
+}
+
+fn network_choice(ui: &mut egui::Ui, internet: &mut bool) {
+    ui.horizontal_wrapped(|ui| {
+        ui.radio_value(internet, false, "Radmin VPN");
+        ui.radio_value(internet, true, "Internet (Iroh)");
+    });
+    ui.label(muted(if *internet {
+        "Usa a rede pública da n0 para o encontro. O vídeo segue direto quando possível ou passa criptografado pelo retransmissor."
+    } else {
+        "Todos precisam estar na mesma rede VPN."
+    },14.));
 }
 
 impl eframe::App for SincroApp {

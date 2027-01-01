@@ -27,6 +27,9 @@ use tokio::net::{TcpListener, TcpSocket, TcpStream, UdpSocket};
 use tokio::sync::{Mutex, mpsc};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
+mod transport;
+use transport::Quic;
+
 const MAX_OUTBOUND_VIDEO_QUEUE: usize = 4;
 
 #[derive(Debug, Error)]
@@ -81,12 +84,34 @@ pub enum NetEvent {
         addr: SocketAddr,
         tcp_port: u16,
     },
+    ConnectFailed {
+        expected_key: Option<[u8; 32]>,
+        stage: &'static str,
+        reason: String,
+    },
+    Diagnostic {
+        stage: &'static str,
+        reason: String,
+    },
+    RouteChanged {
+        peer_id: PeerId,
+        transport: &'static str,
+    },
+    InviteWritten {
+        peer_id: PeerId,
+    },
+    InviteDropped {
+        peer_id: PeerId,
+    },
     Error(String),
 }
 
 #[derive(Debug)]
 pub enum NetCommand {
     ClosureContacts(Vec<[u8; 32]>),
+    ConnectIroh {
+        expected_key: [u8; 32],
+    },
     ConnectPeer {
         addr: SocketAddr,
         expected_key: Option<[u8; 32]>,
@@ -128,9 +153,9 @@ pub enum NetCommand {
 #[derive(Clone)]
 struct PeerTransportHandle {
     public_key: [u8; 32],
-    control_tx: mpsc::Sender<Vec<u8>>,
+    control_tx: mpsc::Sender<ControlPacket>,
     video_tx: mpsc::Sender<OutboundVideoPacket>,
-    quic_conn: Option<Connection>,
+    quic_conn: Option<Quic>,
 }
 
 #[derive(Clone)]
@@ -147,11 +172,75 @@ pub struct PeerNode {
     pub local_peer_id: PeerId,
     pub quic_addr: SocketAddr,
     pub tcp_addr: Option<SocketAddr>,
+    pub discovery_addr: Option<SocketAddr>,
     cmd_tx: mpsc::Sender<NetCommand>,
     event_rx: mpsc::Receiver<NetEvent>,
 }
 
+#[derive(Clone)]
+struct ControlPacket {
+    frame: Vec<u8>,
+    invite: bool,
+}
+
+fn diagnostic(events: &mpsc::Sender<NetEvent>, stage: &'static str, reason: impl ToString) {
+    let _ = events.try_send(NetEvent::Diagnostic {
+        stage,
+        reason: reason.to_string(),
+    });
+}
+
+enum Listener {
+    Vpn(Endpoint, IdentityCert),
+    Internet(iroh::Endpoint),
+}
+
+#[derive(Clone)]
+struct Sessions {
+    local_peer_id: PeerId,
+    trust: Arc<TrustStore>,
+    peers: Arc<Mutex<HashMap<PeerId, PeerTransportHandle>>>,
+    reasm: Arc<Mutex<Option<FrameReassembler>>>,
+    events: mpsc::Sender<NetEvent>,
+}
+
+impl Sessions {
+    fn new(local_peer_id: PeerId, trust: Arc<TrustStore>) -> (Self, mpsc::Receiver<NetEvent>) {
+        let (events, rx) = mpsc::channel(512);
+        (
+            Self {
+                local_peer_id,
+                trust,
+                events,
+                peers: Default::default(),
+                reasm: Default::default(),
+            },
+            rx,
+        )
+    }
+}
+
 impl PeerNode {
+    pub async fn start_iroh(
+        signing_key: SigningKey,
+        bind_ip: Ipv4Addr,
+        initial_approved_keys: Vec<[u8; 32]>,
+        allow_invite_applicants: bool,
+    ) -> Result<Self, NetError> {
+        let trust = TrustStore::new(initial_approved_keys, allow_invite_applicants);
+        let (ep, quic_addr) = transport::internet_endpoint(&signing_key, bind_ip).await?;
+        let (sessions, events) = Sessions::new(PeerId::from_public_key(ep.id().as_bytes()), trust);
+        transport::accept_internet(ep.clone(), sessions.clone());
+        Ok(Self::run(
+            Listener::Internet(ep),
+            sessions,
+            events,
+            Default::default(),
+            quic_addr,
+            (None, None),
+        ))
+    }
+
     /// Starts a QUIC + authenticated TLS/TCP fallback node bound strictly to `config.bind_ip`.
     /// Binding to `0.0.0.0` is unconditionally rejected.
     pub async fn start(
@@ -177,40 +266,32 @@ impl PeerNode {
 
         // Optional authenticated TLS/TCP fallback listener on the same VPN IPv4.
         let tcp_bind = SocketAddr::new(IpAddr::V4(config.bind_ip), config.tcp_fallback_port);
-        let tcp_listener = TcpListener::bind(tcp_bind).await.ok();
+        let (sessions, event_rx) = Sessions::new(id.peer_id, trust.clone());
+        let event_tx = sessions.events.clone();
+        let tcp_listener = match TcpListener::bind(tcp_bind).await {
+            Ok(listener) => Some(listener),
+            Err(e) => {
+                diagnostic(&event_tx, "tcp_bind", e);
+                None
+            }
+        };
         let tcp_addr = tcp_listener.as_ref().and_then(|l| l.local_addr().ok());
-
-        let (cmd_tx, cmd_rx) = mpsc::channel(256);
-        let (event_tx, event_rx) = mpsc::channel(512);
-
-        let peers: Arc<Mutex<HashMap<PeerId, PeerTransportHandle>>> =
-            Arc::new(Mutex::new(HashMap::new()));
-        let active_reassembler: Arc<Mutex<Option<FrameReassembler>>> = Arc::new(Mutex::new(None));
-        let msg_seq = Arc::new(AtomicU64::new(1));
-        let group_slot: Arc<Mutex<Option<GroupId>>> = Arc::new(Mutex::new(config.group_id));
+        let mut discovery_addr = None;
+        let group_slot = Arc::new(Mutex::new(config.group_id));
 
         // Spawn QUIC accept loop.
         {
             let endpoint = endpoint.clone();
-            let id = id.clone();
-            let peers = peers.clone();
-            let reasm = active_reassembler.clone();
-            let ev_tx = event_tx.clone();
+            let sessions = sessions.clone();
             tokio::spawn(async move {
                 while let Some(incoming) = endpoint.accept().await {
-                    let peers = peers.clone();
-                    let reasm = reasm.clone();
-                    let ev_tx = ev_tx.clone();
-                    let local_id = id.peer_id;
+                    let sessions = sessions.clone();
                     tokio::spawn(async move {
                         match incoming.await {
                             Ok(conn) => {
-                                handle_quic_connection(conn, local_id, false, peers, reasm, ev_tx)
-                                    .await;
+                                handle_quic_connection(Quic::Vpn(conn), false, sessions).await
                             }
-                            Err(e) => {
-                                tracing::debug!(err = %e, "handshake QUIC rejeitado");
-                            }
+                            Err(e) => diagnostic(&sessions.events, "quic_auth", e),
                         }
                     });
                 }
@@ -221,18 +302,26 @@ impl PeerNode {
         if let Some(listener) = tcp_listener {
             let tls_srv = build_rustls_server_config(&id, trust.clone()).map_err(NetError::Tls)?;
             let acceptor = TlsAcceptor::from(Arc::new(tls_srv));
-            let peers = peers.clone();
+            let peers = sessions.peers.clone();
             let ev_tx = event_tx.clone();
-            let local_id = id.peer_id;
             tokio::spawn(async move {
                 while let Ok((stream, remote_addr)) = listener.accept().await {
                     let acceptor = acceptor.clone();
                     let peers = peers.clone();
                     let ev_tx = ev_tx.clone();
                     tokio::spawn(async move {
-                        if let Ok(tls_stream) = acceptor.accept(stream).await {
-                            handle_tcp_tls_server(tls_stream, remote_addr, local_id, peers, ev_tx)
-                                .await;
+                        match tokio::time::timeout(Duration::from_secs(4), acceptor.accept(stream))
+                            .await
+                        {
+                            Ok(Ok(tls_stream)) => {
+                                handle_tcp_tls_server(tls_stream, remote_addr, peers, ev_tx).await
+                            }
+                            Ok(Err(e)) => diagnostic(&ev_tx, "tcp_auth", e),
+                            Err(_) => diagnostic(
+                                &ev_tx,
+                                "tcp_auth",
+                                "Tempo de autenticação TCP esgotado.",
+                            ),
                         }
                     });
                 }
@@ -242,273 +331,331 @@ impl PeerNode {
         // Spawn optional signed UDP discovery loop strictly on the chosen adapter IPv4.
         if config.enable_udp_discovery && config.discovery_port != 0 {
             let disc_bind = SocketAddr::new(IpAddr::V4(config.bind_ip), config.discovery_port);
-            if let Ok(sock) = UdpSocket::bind(disc_bind).await {
-                let _ = sock.set_broadcast(true);
-                let sock = Arc::new(sock);
-                let sock_rx = sock.clone();
-                let ev_tx = event_tx.clone();
-                let trust_rx = trust.clone();
-                let local_peer_id = id.peer_id;
-                let group_rx = group_slot.clone();
-                tokio::spawn(async move {
-                    let mut buf = [0u8; 256];
-                    while let Ok((len, src)) = sock_rx.recv_from(&mut buf).await {
-                        if len != DISCOVERY_PACKET_LEN {
-                            continue;
-                        }
-                        if let Ok((ann, sig)) =
-                            DiscoveryAnnouncement::decode_unverified(&buf[..len])
-                        {
-                            if ann.peer_id == local_peer_id {
+            match UdpSocket::bind(disc_bind).await.and_then(|s| {
+                s.set_broadcast(true)?;
+                Ok(s)
+            }) {
+                Err(e) => diagnostic(&event_tx, "udp_bind", e),
+                Ok(sock) => {
+                    discovery_addr = Some(disc_bind);
+                    let sock = Arc::new(sock);
+                    let sock_rx = sock.clone();
+                    let ev_tx = event_tx.clone();
+                    let trust_rx = trust.clone();
+                    let local_peer_id = id.peer_id;
+                    let group_rx = group_slot.clone();
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 256];
+                        while let Ok((len, src)) = sock_rx.recv_from(&mut buf).await {
+                            if len != DISCOVERY_PACKET_LEN {
                                 continue;
                             }
-                            let current_group = *group_rx.lock().await;
-                            if current_group != Some(ann.group_id) {
-                                continue;
+                            if let Ok((ann, sig)) =
+                                DiscoveryAnnouncement::decode_unverified(&buf[..len])
+                            {
+                                if ann.peer_id == local_peer_id {
+                                    continue;
+                                }
+                                let current_group = *group_rx.lock().await;
+                                if current_group != Some(ann.group_id) {
+                                    continue;
+                                }
+                                let Some(key) = trust_rx.approved_peer_key(ann.peer_id) else {
+                                    continue;
+                                };
+                                if ann.verify_with_public_key(&sig, &key).is_err() {
+                                    continue;
+                                }
+                                let _ = ev_tx
+                                    .send(NetEvent::DiscoveryHint {
+                                        peer_id: ann.peer_id,
+                                        addr: SocketAddr::new(src.ip(), ann.quic_port),
+                                        tcp_port: ann.tcp_port,
+                                    })
+                                    .await;
                             }
-                            // Hints are validated against approved keys; still never grant auth by themselves.
-                            let _ = &trust_rx;
-                            let _ = &sig;
-                            let _ = ev_tx
-                                .send(NetEvent::DiscoveryHint {
-                                    peer_id: ann.peer_id,
-                                    addr: SocketAddr::new(src.ip(), ann.quic_port),
-                                    tcp_port: ann.tcp_port,
-                                })
-                                .await;
                         }
-                    }
-                });
+                    });
 
-                let sock_tx = sock;
-                let key_tx = signing_key.clone();
-                let local_peer_id = id.peer_id;
-                let quic_port = quic_addr.port();
-                let tcp_port = tcp_addr
-                    .map(|a| a.port())
-                    .unwrap_or(config.tcp_fallback_port);
-                let disc_port = config.discovery_port;
-                let group_tx = group_slot.clone();
-                let broadcast_ip = subnet_broadcast_guess(config.bind_ip);
-                tokio::spawn(async move {
-                    let mut interval = tokio::time::interval(Duration::from_secs(5));
-                    loop {
-                        interval.tick().await;
-                        let Some(group_id) = *group_tx.lock().await else {
-                            continue;
-                        };
-                        let now_unix = SystemTime::now()
-                            .duration_since(UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_secs();
-                        let ann = DiscoveryAnnouncement {
-                            group_id,
-                            peer_id: local_peer_id,
-                            quic_port,
-                            tcp_port,
-                            timestamp_unix: now_unix,
-                        };
-                        let pkt = ann.encode_signed(&key_tx);
-                        let target = SocketAddr::new(IpAddr::V4(broadcast_ip), disc_port);
-                        let _ = sock_tx.send_to(&pkt, target).await;
-                    }
-                });
+                    let sock_tx = sock;
+                    let key_tx = signing_key.clone();
+                    let local_peer_id = id.peer_id;
+                    let quic_port = quic_addr.port();
+                    let tcp_port = tcp_addr
+                        .map(|a| a.port())
+                        .unwrap_or(config.tcp_fallback_port);
+                    let disc_port = config.discovery_port;
+                    let group_tx = group_slot.clone();
+                    let broadcast_ip = subnet_broadcast_guess(config.bind_ip);
+                    tokio::spawn(async move {
+                        let mut interval = tokio::time::interval(Duration::from_secs(5));
+                        loop {
+                            interval.tick().await;
+                            let Some(group_id) = *group_tx.lock().await else {
+                                continue;
+                            };
+                            let now_unix = SystemTime::now()
+                                .duration_since(UNIX_EPOCH)
+                                .unwrap_or_default()
+                                .as_secs();
+                            let ann = DiscoveryAnnouncement {
+                                group_id,
+                                peer_id: local_peer_id,
+                                quic_port,
+                                tcp_port,
+                                timestamp_unix: now_unix,
+                            };
+                            let pkt = ann.encode_signed(&key_tx);
+                            let target = SocketAddr::new(IpAddr::V4(broadcast_ip), disc_port);
+                            let _ = sock_tx.send_to(&pkt, target).await;
+                        }
+                    });
+                }
             }
         }
+        Ok(Self::run(
+            Listener::Vpn(endpoint, id),
+            sessions,
+            event_rx,
+            group_slot,
+            quic_addr,
+            (tcp_addr, discovery_addr),
+        ))
+    }
 
-        // Spawn command loop.
-        {
-            let endpoint = endpoint.clone();
-            let id = id.clone();
-            let trust = trust.clone();
-            let peers = peers.clone();
-            let reasm = active_reassembler.clone();
-            let ev_tx = event_tx.clone();
-            let msg_seq = msg_seq.clone();
-            let group_slot = group_slot.clone();
-            tokio::spawn(async move {
-                let mut cmd_rx = cmd_rx;
-                while let Some(cmd) = cmd_rx.recv().await {
-                    match cmd {
-                        NetCommand::ClosureContacts(keys) => trust.set_closure_contacts(keys),
-                        NetCommand::ConnectPeer {
-                            addr,
-                            expected_key,
-                            tcp_fallback,
-                        } => {
-                            let ep = endpoint.clone();
-                            let id_c = id.clone();
-                            let trust_c = trust.clone();
-                            let peers_c = peers.clone();
-                            let reasm_c = reasm.clone();
-                            let ev_c = ev_tx.clone();
-                            tokio::spawn(async move {
-                                let quic_res = async {
-                                    let client_cfg = build_quinn_client_config(
-                                        &id_c,
-                                        trust_c.clone(),
-                                        expected_key,
-                                    )
-                                    .map_err(NetError::Tls)?;
-                                    let connecting = ep
-                                        .connect_with(client_cfg, addr, "sincro.local")
-                                        .map_err(|e| NetError::Io(e.to_string()))?;
-                                    tokio::time::timeout(Duration::from_secs(4), connecting)
-                                        .await
-                                        .map_err(|_| NetError::Io("timeout QUIC".into()))?
-                                        .map_err(|e| NetError::Io(e.to_string()))
-                                }
-                                .await;
-
-                                match quic_res {
-                                    Ok(conn) => {
-                                        handle_quic_connection(
-                                            conn,
-                                            id_c.peer_id,
-                                            true,
-                                            peers_c,
-                                            reasm_c,
-                                            ev_c,
-                                        )
-                                        .await;
-                                    }
-                                    Err(quic_err) => {
-                                        if let Some(tcp_addr) = tcp_fallback {
-                                            if let Err(tcp_err) = connect_tcp_tls_fallback(
-                                                tcp_addr,
-                                                config.bind_ip,
-                                                &id_c,
-                                                trust_c,
-                                                expected_key,
-                                                peers_c,
-                                                ev_c.clone(),
-                                            )
-                                            .await
-                                            {
-                                                let _ = ev_c
-                                                    .send(NetEvent::Error(format!(
-                                                        "Falha QUIC ({quic_err}) e TCP fallback ({tcp_err}) para {addr}"
-                                                    )))
-                                                    .await;
-                                            }
-                                        } else {
-                                            let _ = ev_c
-                                                .send(NetEvent::Error(format!(
-                                                    "Falha ao conectar em {addr}: {quic_err}"
-                                                )))
-                                                .await;
-                                        }
-                                    }
-                                }
-                            });
+    fn run(
+        listener: Listener,
+        sessions: Sessions,
+        event_rx: mpsc::Receiver<NetEvent>,
+        group_slot: Arc<Mutex<Option<GroupId>>>,
+        quic_addr: SocketAddr,
+        (tcp_addr, discovery_addr): (Option<SocketAddr>, Option<SocketAddr>),
+    ) -> Self {
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(256);
+        let local_peer_id = sessions.local_peer_id;
+        let trust = sessions.trust.clone();
+        let peers = sessions.peers.clone();
+        let ev_tx = sessions.events.clone();
+        let reasm = sessions.reasm.clone();
+        let msg_seq = AtomicU64::new(1);
+        tokio::spawn(async move {
+            while let Some(cmd) = cmd_rx.recv().await {
+                match cmd {
+                    NetCommand::ClosureContacts(keys) => trust.set_closure_contacts(keys),
+                    NetCommand::ConnectIroh { expected_key } => {
+                        if let Listener::Internet(ep) = &listener {
+                            tokio::spawn(transport::dial_internet(
+                                ep.clone(),
+                                expected_key,
+                                sessions.clone(),
+                            ));
                         }
-                        NetCommand::SendControl { to, message } => {
-                            let audio = matches!(
-                                message,
-                                ControlMessage::Audio { .. } | ControlMessage::Opus { .. }
-                            );
-                            let id_num = msg_seq.fetch_add(1, Ordering::Relaxed);
-                            if let Ok(frame) = encode_control_frame(&ControlEnvelope {
-                                message_id: id_num,
-                                message,
-                            }) {
-                                let handle = peers.lock().await.get(&to).cloned();
-                                if let Some(h) = handle
-                                    && (!audio
-                                        || (trust.is_approved(&h.public_key)
-                                            && h.control_tx.capacity() > 16))
-                                {
-                                    let _ = h.control_tx.try_send(frame);
-                                }
-                            }
-                        }
-                        NetCommand::BroadcastControl { message } => {
-                            let id_num = msg_seq.fetch_add(1, Ordering::Relaxed);
-                            if let Ok(frame) = encode_control_frame(&ControlEnvelope {
-                                message_id: id_num,
-                                message,
-                            }) {
-                                for h in peers
-                                    .lock()
+                    }
+                    NetCommand::ConnectPeer {
+                        addr,
+                        expected_key,
+                        tcp_fallback,
+                    } => {
+                        let Listener::Vpn(ep, id) = &listener else {
+                            continue;
+                        };
+                        let ep = ep.clone();
+                        let id_c = id.clone();
+                        let trust_c = trust.clone();
+                        let peers_c = peers.clone();
+                        let sessions = sessions.clone();
+                        let ev_c = ev_tx.clone();
+                        tokio::spawn(async move {
+                            let quic_res = async {
+                                let client_cfg =
+                                    build_quinn_client_config(&id_c, trust_c.clone(), expected_key)
+                                        .map_err(NetError::Tls)?;
+                                let connecting = ep
+                                    .connect_with(client_cfg, addr, "sincro.local")
+                                    .map_err(|e| NetError::Io(e.to_string()))?;
+                                tokio::time::timeout(Duration::from_secs(4), connecting)
                                     .await
-                                    .values()
-                                    .filter(|h| trust.is_approved(&h.public_key))
+                                    .map_err(|_| NetError::Io("timeout QUIC".into()))?
+                                    .map_err(|e| NetError::Io(e.to_string()))
+                            }
+                            .await;
+
+                            match quic_res {
+                                Ok(conn) => {
+                                    handle_quic_connection(Quic::Vpn(conn), true, sessions).await;
+                                }
+                                Err(quic_err) => {
+                                    let (stage, reason) = if let Some(tcp_addr) = tcp_fallback {
+                                        tracing::info!(err=%quic_err,"QUIC indisponível, tentando TLS/TCP");
+                                        let Err(tcp_err) = connect_tcp_tls_fallback(
+                                            tcp_addr,
+                                            match quic_addr.ip() {
+                                                IpAddr::V4(ip) => ip,
+                                                IpAddr::V6(_) => return,
+                                            },
+                                            &id_c,
+                                            trust_c,
+                                            expected_key,
+                                            peers_c,
+                                            ev_c.clone(),
+                                        )
+                                        .await
+                                        else {
+                                            return;
+                                        };
+                                        (
+                                            if matches!(tcp_err, NetError::Tls(_)) {
+                                                "tcp_auth"
+                                            } else {
+                                                "tcp_connect"
+                                            },
+                                            format!("Falha QUIC ({quic_err}) e TCP ({tcp_err})"),
+                                        )
+                                    } else {
+                                        (
+                                            "quic_connect",
+                                            format!("Falha ao conectar via QUIC: {quic_err}"),
+                                        )
+                                    };
+                                    let _ = ev_c
+                                        .send(NetEvent::ConnectFailed {
+                                            expected_key,
+                                            stage,
+                                            reason,
+                                        })
+                                        .await;
+                                }
+                            }
+                        });
+                    }
+                    NetCommand::SendControl { to, message } => {
+                        let audio = matches!(
+                            message,
+                            ControlMessage::Audio { .. } | ControlMessage::Opus { .. }
+                        );
+                        let invite = matches!(message, ControlMessage::MemberInvite { .. });
+                        let encoded = encode_control_frame(&ControlEnvelope {
+                            message_id: msg_seq.fetch_add(1, Ordering::Relaxed),
+                            message,
+                        });
+                        let handle = peers.lock().await.get(&to).cloned();
+                        let sent = match (handle, encoded) {
+                            (Some(h), Ok(frame))
+                                if !audio
+                                    || (trust.is_approved(&h.public_key)
+                                        && h.control_tx.capacity() > 16) =>
+                            {
+                                h.control_tx
+                                    .try_send(ControlPacket { frame, invite })
+                                    .is_ok()
+                            }
+                            _ => false,
+                        };
+                        if !sent && invite {
+                            let _ = ev_tx.send(NetEvent::InviteDropped { peer_id: to }).await;
+                        } else if !sent && !audio {
+                            diagnostic(
+                                &ev_tx,
+                                "control_queue",
+                                "Canal de controle indisponível ou cheio.",
+                            );
+                        }
+                    }
+                    NetCommand::BroadcastControl { message } => {
+                        let id_num = msg_seq.fetch_add(1, Ordering::Relaxed);
+                        if let Ok(frame) = encode_control_frame(&ControlEnvelope {
+                            message_id: id_num,
+                            message,
+                        }) {
+                            for h in peers
+                                .lock()
+                                .await
+                                .values()
+                                .filter(|h| trust.is_approved(&h.public_key))
+                            {
+                                if h.control_tx
+                                    .try_send(ControlPacket {
+                                        frame: frame.clone(),
+                                        invite: false,
+                                    })
+                                    .is_err()
                                 {
-                                    let _ = h.control_tx.try_send(frame.clone());
+                                    diagnostic(&ev_tx, "control_queue", "Fila de controle cheia.");
                                 }
                             }
                         }
-                        NetCommand::FanoutVideo {
-                            viewers,
+                    }
+                    NetCommand::FanoutVideo {
+                        viewers,
+                        stream_id,
+                        epoch,
+                        frame_seq,
+                        capture_pts_us,
+                        is_idr,
+                        has_sps_pps,
+                        access_unit,
+                    } => {
+                        let mut flags = 0u8;
+                        if is_idr {
+                            flags |= FLAG_IDR;
+                        }
+                        if has_sps_pps {
+                            flags |= FLAG_HAS_SPS_PPS;
+                        }
+                        let pkt = OutboundVideoPacket {
                             stream_id,
                             epoch,
                             frame_seq,
                             capture_pts_us,
-                            is_idr,
-                            has_sps_pps,
-                            access_unit,
-                        } => {
-                            let mut flags = 0u8;
-                            if is_idr {
-                                flags |= FLAG_IDR;
-                            }
-                            if has_sps_pps {
-                                flags |= FLAG_HAS_SPS_PPS;
-                            }
-                            let pkt = OutboundVideoPacket {
-                                stream_id,
-                                epoch,
-                                frame_seq,
-                                capture_pts_us,
-                                flags,
-                                data: access_unit,
-                            };
-                            let guard = peers.lock().await;
-                            for viewer in viewers {
-                                if let Some(h) = guard.get(&viewer)
-                                    && trust.is_approved(&h.public_key)
-                                {
-                                    // Non-blocking try_send: slow viewer drops frames instead of blocking encoder/other viewers.
-                                    let _ = h.video_tx.try_send(pkt.clone());
-                                }
-                            }
-                        }
-                        NetCommand::SetActiveViewStream { stream_id } => {
-                            let mut guard = reasm.lock().await;
-                            *guard = stream_id.map(FrameReassembler::new);
-                        }
-                        NetCommand::DisconnectPeer { peer_id, reason } => {
-                            if let Some(h) = peers.lock().await.remove(&peer_id)
-                                && let Some(conn) = h.quic_conn
+                            flags,
+                            data: access_unit,
+                        };
+                        let guard = peers.lock().await;
+                        for viewer in viewers {
+                            if let Some(h) = guard.get(&viewer)
+                                && trust.is_approved(&h.public_key)
                             {
-                                conn.close(0u32.into(), reason.as_bytes());
+                                // Non-blocking try_send: slow viewer drops frames instead of blocking encoder/other viewers.
+                                let _ = h.video_tx.try_send(pkt.clone());
                             }
-                        }
-                        NetCommand::UpdateTrust {
-                            approved_keys,
-                            allow_applicants,
-                            group_id,
-                        } => {
-                            trust.replace_approved(approved_keys);
-                            trust.set_allow_invite_applicants(allow_applicants);
-                            *group_slot.lock().await = group_id;
-                        }
-                        NetCommand::Shutdown => {
-                            endpoint.close(0u32.into(), b"shutdown");
-                            break;
                         }
                     }
+                    NetCommand::SetActiveViewStream { stream_id } => {
+                        let mut guard = reasm.lock().await;
+                        *guard = stream_id.map(FrameReassembler::new);
+                    }
+                    NetCommand::DisconnectPeer { peer_id, reason } => {
+                        if let Some(h) = peers.lock().await.remove(&peer_id)
+                            && let Some(conn) = h.quic_conn
+                        {
+                            conn.close(0, reason.as_bytes());
+                        }
+                    }
+                    NetCommand::UpdateTrust {
+                        approved_keys,
+                        allow_applicants,
+                        group_id,
+                    } => {
+                        trust.replace_approved(approved_keys);
+                        trust.set_allow_invite_applicants(allow_applicants);
+                        *group_slot.lock().await = group_id;
+                    }
+                    NetCommand::Shutdown => break,
                 }
-            });
-        }
-
-        Ok(Self {
-            local_peer_id: id.peer_id,
+            }
+            match listener {
+                Listener::Vpn(ep, _) => ep.close(0u32.into(), b"shutdown"),
+                Listener::Internet(ep) => ep.close().await,
+            }
+        });
+        Self {
+            local_peer_id,
             quic_addr,
             tcp_addr,
+            discovery_addr,
             cmd_tx,
             event_rx,
-        })
+        }
     }
 
     pub fn command_sender(&self) -> mpsc::Sender<NetCommand> {
@@ -546,72 +693,43 @@ fn peer_pubkey_from_quic(conn: &Connection) -> Option<[u8; 32]> {
     extract_ed25519_pubkey(first).ok()
 }
 
-async fn handle_quic_connection(
-    conn: Connection,
-    local_peer_id: PeerId,
-    is_outbound: bool,
-    peers: Arc<Mutex<HashMap<PeerId, PeerTransportHandle>>>,
-    active_reassembler: Arc<Mutex<Option<FrameReassembler>>>,
-    event_tx: mpsc::Sender<NetEvent>,
-) {
-    let Some(remote_pubkey) = peer_pubkey_from_quic(&conn) else {
-        conn.close(1u32.into(), b"missing-ed25519-cert");
+async fn handle_quic_connection(conn: Quic, is_outbound: bool, sessions: Sessions) {
+    let Sessions {
+        local_peer_id,
+        trust,
+        peers,
+        reasm: active_reassembler,
+        events: event_tx,
+    } = sessions;
+    let Some((remote_pubkey, remote_addr)) = conn.identity() else {
+        conn.close(1, b"missing-ed25519-cert");
         return;
     };
     let remote_peer_id = PeerId::from_public_key(&remote_pubkey);
-    let remote_addr = conn.remote_address();
-
-    let (send_stream, recv_stream) = if is_outbound {
-        match conn.open_bi().await {
-            Ok((mut s, mut r)) => {
-                // Send preface to wake server's accept_bi() and wait for server ack so
-                // TLS 1.3 client-cert rejections fail before reporting PeerConnected.
-                if s.write_all(b"SNC0").await.is_err() {
-                    let _ = event_tx
-                        .send(NetEvent::Error(format!(
-                            "Conexão recusada por {remote_addr} (certificado não autorizado)"
-                        )))
-                        .await;
-                    return;
-                }
-                let mut ack = [0u8; 4];
-                if r.read_exact(&mut ack).await.is_err() || &ack != b"SNC0" {
-                    let _ = event_tx
-                        .send(NetEvent::Error(format!(
-                            "Conexão recusada por {remote_addr} (membro não autorizado)"
-                        )))
-                        .await;
-                    return;
-                }
-                (s, r)
-            }
-            Err(e) => {
-                let _ = event_tx
-                    .send(NetEvent::Error(format!(
-                        "Falha ao abrir canal com {remote_addr}: {e}"
-                    )))
-                    .await;
-                return;
-            }
+    let Ok(Some((send_stream, recv_stream))) =
+        tokio::time::timeout(Duration::from_secs(4), conn.control(is_outbound)).await
+    else {
+        conn.close(1, b"bad-stream-preface");
+        let stage = match conn {
+            Quic::Vpn(_) => "quic_auth",
+            Quic::Internet(_) => "iroh_auth",
+        };
+        let reason = "O outro computador não confirmou o canal autenticado.";
+        if is_outbound {
+            let _ = event_tx
+                .send(NetEvent::ConnectFailed {
+                    expected_key: Some(remote_pubkey),
+                    stage,
+                    reason: reason.into(),
+                })
+                .await;
+        } else {
+            diagnostic(&event_tx, stage, reason);
         }
-    } else {
-        match conn.accept_bi().await {
-            Ok((mut s, mut r)) => {
-                let mut preface = [0u8; 4];
-                if r.read_exact(&mut preface).await.is_err() || &preface != b"SNC0" {
-                    conn.close(1u32.into(), b"bad-stream-preface");
-                    return;
-                }
-                if s.write_all(b"SNC0").await.is_err() {
-                    return;
-                }
-                (s, r)
-            }
-            Err(_) => return,
-        }
+        return;
     };
 
-    let (control_tx, mut control_rx) = mpsc::channel::<Vec<u8>>(64);
+    let (control_tx, mut control_rx) = mpsc::channel::<ControlPacket>(64);
     let (video_tx, mut video_rx) = mpsc::channel::<OutboundVideoPacket>(MAX_OUTBOUND_VIDEO_QUEUE);
     let session = control_tx.downgrade();
 
@@ -619,7 +737,7 @@ async fn handle_quic_connection(
         let mut guard = peers.lock().await;
         // Choose the same initiator on both ends, atomically with registration.
         if guard.contains_key(&remote_peer_id) && is_outbound != (local_peer_id > remote_peer_id) {
-            conn.close(0u32.into(), b"duplicate-connection");
+            conn.close(0, b"duplicate-connection");
             return;
         }
         if let Some(old) = guard.insert(
@@ -632,29 +750,36 @@ async fn handle_quic_connection(
             },
         ) && let Some(old_conn) = old.quic_conn
         {
-            old_conn.close(0u32.into(), b"replaced");
+            old_conn.close(0, b"replaced");
         }
     }
 
+    let transport = conn.transport();
     let _ = event_tx
         .send(NetEvent::PeerConnected {
             peer_id: remote_peer_id,
             public_key: remote_pubkey,
             remote_addr,
-            transport: "QUIC",
+            transport,
             max_datagram_size: conn.max_datagram_size(),
         })
         .await;
 
-    // Control writer task.
     let mut send_s = send_stream;
+    let write_events = event_tx.clone();
     let writer_task = tokio::spawn(async move {
-        while let Some(frame) = control_rx.recv().await {
-            if send_s.write_all(&frame).await.is_err() {
+        while let Some(packet) = control_rx.recv().await {
+            let success = send_s.write_all(&packet.frame).await.is_ok();
+            if packet.invite {
+                report_invite(&write_events, remote_peer_id, success).await;
+            }
+            if !success {
                 break;
             }
         }
     });
+
+    let route_task = conn.watch_route(transport, remote_peer_id, event_tx.clone());
 
     // Video datagram writer task (fragmented to connection.max_datagram_size()).
     let conn_v = conn.clone();
@@ -671,7 +796,7 @@ async fn handle_quic_connection(
                 mtu,
             ) {
                 for frag in frags {
-                    if conn_v.send_datagram(frag).is_err() {
+                    if !conn_v.send_datagram(frag) {
                         break;
                     }
                 }
@@ -683,8 +808,12 @@ async fn handle_quic_connection(
     let conn_d = conn.clone();
     let reasm_d = active_reassembler.clone();
     let ev_d = event_tx.clone();
+    let media_trust = trust.clone();
     let dgram_reader_task = tokio::spawn(async move {
-        while let Ok(dgram) = conn_d.read_datagram().await {
+        while let Some(dgram) = conn_d.read_datagram().await {
+            if !media_trust.is_approved(&remote_pubkey) {
+                continue;
+            }
             let mut guard = reasm_d.lock().await;
             if let Some(reasm) = guard.as_mut()
                 && let Ok(outcome) = reasm.push_datagram(&dgram, Instant::now())
@@ -703,21 +832,53 @@ async fn handle_quic_connection(
 
     // Control reader loop (validates 12-byte header BEFORE allocating payload).
     let mut recv_s = recv_stream;
+    let incoming_iroh = !is_outbound && matches!(conn, Quic::Internet(_));
+    let mut context_seen = false;
+    let mut request_seen = false;
     let disconnect_reason = loop {
         let mut hdr = [0u8; CONTROL_HEADER_LEN];
-        if let Err(e) = recv_s.read_exact(&mut hdr).await {
+        let header = recv_s.read_exact(&mut hdr);
+        let result = if incoming_iroh && !request_seen && !trust.is_approved(&remote_pubkey) {
+            match tokio::time::timeout(Duration::from_secs(15), header).await {
+                Ok(result) => result,
+                Err(_) => break "pedido de entrada ausente".into(),
+            }
+        } else {
+            header.await
+        };
+        if let Err(e) = result {
             break format!("stream fechado: {e}");
         }
         let len = match parse_control_header(&hdr) {
             Ok(n) => n,
             Err(e) => break format!("cabeçalho inválido: {e}"),
         };
+        let pending = incoming_iroh && !trust.is_approved(&remote_pubkey);
+        if pending && len > 1024 {
+            break "pedido de entrada excede o limite".into();
+        }
         let mut payload = vec![0u8; len];
-        if let Err(e) = recv_s.read_exact(&mut payload).await {
-            break format!("payload truncado: {e}");
+        match tokio::time::timeout(Duration::from_secs(10), recv_s.read_exact(&mut payload)).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => break format!("payload truncado: {e}"),
+            Err(_) => break "tempo de leitura do controle esgotado".into(),
         }
         match decode_control_payload(&payload) {
             Ok(env) => {
+                // An applicant may submit one request. A former member may request a signed closure.
+                if pending {
+                    match &env.message {
+                        ControlMessage::InviteContext { .. } if !context_seen && !request_seen => {
+                            context_seen = true
+                        }
+                        ControlMessage::MemberInvite { .. } | ControlMessage::Hello { .. }
+                            if !request_seen =>
+                        {
+                            request_seen = true
+                        }
+                        _ => break "controle não autorizado antes da aprovação".into(),
+                    }
+                }
                 if event_tx
                     .send(NetEvent::ControlReceived {
                         from: remote_peer_id,
@@ -736,6 +897,9 @@ async fn handle_quic_connection(
         }
     };
 
+    if let Some(task) = route_task {
+        task.abort();
+    }
     writer_task.abort();
     video_writer_task.abort();
     dgram_reader_task.abort();
@@ -749,10 +913,20 @@ async fn handle_quic_connection(
     .await;
 }
 
+async fn report_invite(events: &mpsc::Sender<NetEvent>, peer_id: PeerId, success: bool) {
+    let _ = events
+        .send(if success {
+            NetEvent::InviteWritten { peer_id }
+        } else {
+            NetEvent::InviteDropped { peer_id }
+        })
+        .await;
+}
+
 async fn finish_session(
     peers: &Mutex<HashMap<PeerId, PeerTransportHandle>>,
     peer_id: PeerId,
-    session: mpsc::WeakSender<Vec<u8>>,
+    session: mpsc::WeakSender<ControlPacket>,
     event_tx: &mpsc::Sender<NetEvent>,
     reason: String,
 ) {
@@ -781,29 +955,31 @@ async fn connect_tcp_tls_fallback(
     expected_key: Option<[u8; 32]>,
     peers: Arc<Mutex<HashMap<PeerId, PeerTransportHandle>>>,
     event_tx: mpsc::Sender<NetEvent>,
-) -> Result<(), String> {
-    let tls_cfg = build_rustls_client_config(id, trust, expected_key)?;
+) -> Result<(), NetError> {
+    let tls_cfg = build_rustls_client_config(id, trust, expected_key).map_err(NetError::Tls)?;
     let connector = TlsConnector::from(Arc::new(tls_cfg));
-    let socket = TcpSocket::new_v4().map_err(|e| e.to_string())?;
+    let socket = TcpSocket::new_v4().map_err(|e| NetError::Io(e.to_string()))?;
     socket
         .bind(SocketAddr::from((bind_ip, 0)))
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| NetError::Io(e.to_string()))?;
     let tcp = tokio::time::timeout(Duration::from_secs(4), socket.connect(addr))
         .await
-        .map_err(|_| "timeout TCP".to_string())?
-        .map_err(|e| e.to_string())?;
-    let server_name = ServerName::try_from("sincro.local").map_err(|e| e.to_string())?;
-    let tls = connector
-        .connect(server_name, tcp)
+        .map_err(|_| NetError::Io("timeout TCP".into()))?
+        .map_err(|e| NetError::Io(e.to_string()))?;
+    let server_name =
+        ServerName::try_from("sincro.local").map_err(|e| NetError::Tls(e.to_string()))?;
+    let tls = tokio::time::timeout(Duration::from_secs(4), connector.connect(server_name, tcp))
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|_| NetError::Tls("timeout TLS".into()))?
+        .map_err(|e| NetError::Tls(e.to_string()))?;
     let peer_key = tls
         .get_ref()
         .1
         .peer_certificates()
         .and_then(|c| c.first())
         .ok_or("sem certificado do servidor")
-        .and_then(|c| extract_ed25519_pubkey(c).map_err(|_| "chave não Ed25519"))?;
+        .and_then(|c| extract_ed25519_pubkey(c).map_err(|_| "chave não Ed25519"))
+        .map_err(|e| NetError::Tls(e.into()))?;
     run_tcp_tls_session(tls, addr, peer_key, peers, event_tx).await;
     Ok(())
 }
@@ -811,7 +987,6 @@ async fn connect_tcp_tls_fallback(
 async fn handle_tcp_tls_server(
     tls: tokio_rustls::server::TlsStream<TcpStream>,
     remote_addr: SocketAddr,
-    _local_peer_id: PeerId,
     peers: Arc<Mutex<HashMap<PeerId, PeerTransportHandle>>>,
     event_tx: mpsc::Sender<NetEvent>,
 ) {
@@ -838,7 +1013,7 @@ async fn run_tcp_tls_session<S>(
 {
     let remote_peer_id = PeerId::from_public_key(&remote_pubkey);
     let (mut reader, mut writer) = tokio::io::split(stream);
-    let (control_tx, mut control_rx) = mpsc::channel::<Vec<u8>>(64);
+    let (control_tx, mut control_rx) = mpsc::channel::<ControlPacket>(64);
     let (video_tx, mut video_rx) = mpsc::channel::<OutboundVideoPacket>(2);
     let session = control_tx.downgrade();
 
@@ -862,13 +1037,14 @@ async fn run_tcp_tls_session<S>(
         })
         .await;
 
+    let write_events = event_tx.clone();
     let write_task = tokio::spawn(async move {
         loop {
             tokio::select! {
                 Some(ctrl) = control_rx.recv() => {
-                    if writer.write_u8(1).await.is_err() || writer.write_all(&ctrl).await.is_err() {
-                        break;
-                    }
+                    let success=writer.write_u8(1).await.is_ok() && writer.write_all(&ctrl.frame).await.is_ok();
+                    if ctrl.invite {report_invite(&write_events,remote_peer_id,success).await;}
+                    if !success {break;}
                 }
                 Some(pkt) = video_rx.recv() => {
                     let len = pkt.data.len();
@@ -979,6 +1155,10 @@ mod tests {
     #[tokio::test]
     async fn unspecified_bind_is_rejected() {
         let key = SigningKey::generate(&mut OsRng);
+        assert!(matches!(
+            PeerNode::start_iroh(key.clone(), Ipv4Addr::UNSPECIFIED, vec![], false).await,
+            Err(NetError::ForbiddenUnspecifiedBind)
+        ));
         let cfg = NetConfig {
             bind_ip: Ipv4Addr::UNSPECIFIED,
             quic_port: 0,
@@ -991,6 +1171,64 @@ mod tests {
             PeerNode::start(key, cfg, vec![], false).await,
             Err(NetError::ForbiddenUnspecifiedBind)
         ));
+    }
+
+    #[tokio::test]
+    async fn unavailable_optional_ports_are_reported_without_disabling_quic() {
+        let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let config = NetConfig {
+            tcp_fallback_port: tcp.local_addr().unwrap().port(),
+            discovery_port: udp.local_addr().unwrap().port(),
+            enable_udp_discovery: true,
+            ..loopback_cfg()
+        };
+        let mut node = PeerNode::start(SigningKey::generate(&mut OsRng), config, vec![], false)
+            .await
+            .unwrap();
+        assert!(node.tcp_addr.is_none() && node.discovery_addr.is_none());
+        assert_ne!(node.quic_addr.port(), 0);
+        assert!(matches!(
+            node.try_recv_event(),
+            Some(NetEvent::Diagnostic {
+                stage: "tcp_bind",
+                ..
+            })
+        ));
+        assert!(matches!(
+            node.try_recv_event(),
+            Some(NetEvent::Diagnostic {
+                stage: "udp_bind",
+                ..
+            })
+        ));
+    }
+
+    fn invite(applicant_public_key: [u8; 32]) -> ControlMessage {
+        ControlMessage::MemberInvite {
+            group_id: uuid::Uuid::new_v4(),
+            applicant_peer_id: PeerId::from_public_key(&applicant_public_key),
+            applicant_public_key,
+            nickname: "Bia".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_invite_without_a_session_is_reported_as_dropped() {
+        let key = SigningKey::generate(&mut OsRng);
+        let message = invite(key.verifying_key().to_bytes());
+        let mut node = PeerNode::start(key, loopback_cfg(), vec![], false)
+            .await
+            .unwrap();
+        node.send_command(NetCommand::SendControl {
+            to: node.local_peer_id,
+            message,
+        })
+        .await
+        .unwrap();
+        assert!(
+            matches!(tokio::time::timeout(Duration::from_secs(2),node.recv_event()).await.unwrap(), Some(NetEvent::InviteDropped{peer_id}) if peer_id==node.local_peer_id)
+        );
     }
 
     #[tokio::test]
@@ -1065,55 +1303,97 @@ mod tests {
 
     #[tokio::test]
     async fn trusted_peers_connect_exchange_control_and_video_while_unknown_rejected() {
+        check_authenticated_quic(false).await;
+    }
+
+    #[tokio::test]
+    async fn iroh_checks_identity_and_exchanges_control_and_video_without_public_services() {
+        check_authenticated_quic(true).await;
+    }
+
+    #[tokio::test]
+    async fn iroh_applicant_can_request_membership_but_cannot_send_room_control() {
+        let owner_key = SigningKey::generate(&mut OsRng);
+        let guest_key = SigningKey::generate(&mut OsRng);
+        let owner_public = owner_key.verifying_key().to_bytes();
+        let guest_public = guest_key.verifying_key().to_bytes();
+        let mut owner = PeerNode::start_iroh(owner_key, Ipv4Addr::LOCALHOST, vec![], true)
+            .await
+            .unwrap();
+        let mut guest = PeerNode::start_iroh(guest_key, Ipv4Addr::LOCALHOST, vec![], false)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5),async {
+            guest.send_command(NetCommand::ConnectIroh{expected_key:owner_public}).await.unwrap();
+            assert!(matches!(owner.recv_event().await,Some(NetEvent::PeerConnected{..})));
+            assert!(matches!(guest.recv_event().await,Some(NetEvent::PeerConnected{..})));
+            let to=owner.local_peer_id;
+            guest.send_command(NetCommand::SendControl{to,message:invite(guest_public)}).await.unwrap();
+            assert!(matches!(owner.recv_event().await,Some(NetEvent::ControlReceived{message:ControlMessage::MemberInvite{..},..})));
+            guest.send_command(NetCommand::SendControl{to,message:ControlMessage::RoomLeave{room_id:uuid::Uuid::new_v4()}}).await.unwrap();
+            assert!(matches!(owner.recv_event().await,Some(NetEvent::PeerDisconnected{peer_id,..}) if peer_id==guest.local_peer_id));
+        }).await.unwrap();
+    }
+
+    async fn check_authenticated_quic(internet: bool) {
         let k_a = SigningKey::generate(&mut OsRng);
         let k_b = SigningKey::generate(&mut OsRng);
         let k_intruder = SigningKey::generate(&mut OsRng);
         let pub_a = k_a.verifying_key().to_bytes();
         let pub_b = k_b.verifying_key().to_bytes();
 
-        let mut node_a = PeerNode::start(k_a, loopback_cfg(), vec![pub_a, pub_b], false)
-            .await
-            .unwrap();
-        let mut node_b = PeerNode::start(k_b, loopback_cfg(), vec![pub_a, pub_b], false)
-            .await
-            .unwrap();
-        let mut intruder = PeerNode::start(k_intruder, loopback_cfg(), vec![pub_a], false)
-            .await
-            .unwrap();
+        let start = |key, keys| async move {
+            if internet {
+                PeerNode::start_iroh(key, Ipv4Addr::LOCALHOST, keys, false)
+                    .await
+                    .unwrap()
+            } else {
+                PeerNode::start(key, loopback_cfg(), keys, false)
+                    .await
+                    .unwrap()
+            }
+        };
+        let mut node_a = start(k_a, vec![pub_a, pub_b]).await;
+        let mut node_b = start(k_b, vec![pub_a, pub_b]).await;
+        let mut intruder = start(k_intruder, vec![pub_a]).await;
+        assert_eq!(node_a.local_peer_id, PeerId::from_public_key(&pub_a));
+        assert_eq!(node_a.quic_addr.ip(), Ipv4Addr::LOCALHOST);
 
-        // Intruder tries to connect to A -> must fail TLS mutual verification.
-        intruder
-            .send_command(NetCommand::ConnectPeer {
-                addr: node_a.quic_addr,
-                expected_key: Some(pub_a),
-                tcp_fallback: None,
-            })
-            .await
-            .unwrap();
+        let addr = node_a.quic_addr;
+        let dial = || {
+            if internet {
+                NetCommand::ConnectIroh {
+                    expected_key: pub_a,
+                }
+            } else {
+                NetCommand::ConnectPeer {
+                    addr,
+                    expected_key: Some(pub_a),
+                    tcp_fallback: None,
+                }
+            }
+        };
+        // Unknown key must be refused before the authenticated channel is announced.
+        intruder.send_command(dial()).await.unwrap();
         let ev = tokio::time::timeout(Duration::from_secs(3), intruder.recv_event())
             .await
             .unwrap()
             .unwrap();
-        assert!(matches!(ev, NetEvent::Error(_)));
+        assert!(matches!(ev, NetEvent::ConnectFailed {expected_key:Some(key), ..} if key==pub_a));
 
         // Trusted peer B connects to A.
-        node_b
-            .send_command(NetCommand::ConnectPeer {
-                addr: node_a.quic_addr,
-                expected_key: Some(pub_a),
-                tcp_fallback: None,
-            })
-            .await
-            .unwrap();
+        node_b.send_command(dial()).await.unwrap();
 
         // Wait for both sides to see PeerConnected.
         let mut a_connected = false;
         let mut b_connected = false;
         for _ in 0..10 {
             if !a_connected
-                && let Ok(Some(NetEvent::PeerConnected { peer_id, .. })) =
-                    tokio::time::timeout(Duration::from_secs(2), node_a.recv_event()).await
+                && let Ok(Some(NetEvent::PeerConnected {
+                    peer_id, transport, ..
+                })) = tokio::time::timeout(Duration::from_secs(2), node_a.recv_event()).await
             {
+                assert_eq!(transport, if internet { "Iroh direto" } else { "QUIC" });
                 assert_eq!(peer_id, node_b.local_peer_id);
                 a_connected = true;
             }
@@ -1129,6 +1409,20 @@ mod tests {
             }
         }
         assert!(a_connected && b_connected);
+
+        node_b
+            .send_command(NetCommand::SendControl {
+                to: node_a.local_peer_id,
+                message: invite(pub_b),
+            })
+            .await
+            .unwrap();
+        assert!(
+            matches!(tokio::time::timeout(Duration::from_secs(2),node_b.recv_event()).await.unwrap(),Some(NetEvent::InviteWritten{peer_id}) if peer_id==node_a.local_peer_id)
+        );
+        assert!(
+            matches!(tokio::time::timeout(Duration::from_secs(2),node_a.recv_event()).await.unwrap(),Some(NetEvent::ControlReceived{from_public_key,message:ControlMessage::MemberInvite{..},..}) if from_public_key==pub_b)
+        );
 
         // Send fragmented H.264 AU via QUIC datagrams from A to B.
         let stream_id = uuid::Uuid::new_v4();
@@ -1277,7 +1571,9 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert!(matches!(ev2, NetEvent::Error(_)));
+        assert!(
+            matches!(ev2, NetEvent::ConnectFailed {expected_key:Some(key), ..} if key==pub_owner)
+        );
 
         let _ = owner.send_command(NetCommand::Shutdown).await;
         let _ = member.send_command(NetCommand::Shutdown).await;

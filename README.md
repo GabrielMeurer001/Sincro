@@ -1,6 +1,6 @@
 <p align="center"><img src="crates/sincro-app/assets/eclipse.png" width="80" alt=""></p>
 <h1 align="center">Sincro</h1>
-<p align="center">Compartilhe uma tela ou janela com seus amigos pelo Radmin VPN.<br>Mostre o jogo e deixe o áudio da chamada fora da transmissão.</p>
+<p align="center">Compartilhe uma tela ou janela com seus amigos pela internet ou pelo Radmin VPN.<br>Mostre o jogo e deixe o áudio da chamada fora da transmissão.</p>
 <p align="center"><strong>Windows 11 x64 · 2 a 5 pessoas · até 1080p a 60 FPS</strong></p>
 <p align="center">
   <a href="https://github.com/GabrielMeurer001/Sincro/releases/latest/download/sincro.exe"><strong>Baixar sincro.exe</strong></a> ·
@@ -11,6 +11,23 @@
 </p>
 
 ![Sala Jogos com a lista de amigos, a sala ativa em verde e o botão Compartilhar tela no canto inferior direito](media/sala.png)
+
+## Conexão na 0.4.0
+
+Ao criar um grupo, escolha como os amigos vão se conectar. Para alterar a escolha em um grupo salvo, abra **Configurações → Rede**, escolha o modo e clique em **Salvar**. Isso encerra a transmissão atual. O dono pode enviar um novo convite para todos adotarem o mesmo modo. O grupo, os membros e as salas são preservados.
+
+| Modo | O que cada amigo precisa |
+| --- | --- |
+| Internet (Iroh) | Sincro 0.4.0 ou posterior e uma interface IPv4 com rota de internet. Basta confirmar o convite. |
+| Radmin VPN | Estar na mesma rede VPN. Os grupos e convites da série 0.3 continuam neste modo por padrão. |
+
+No modo Internet, o Sincro usa um [retransmissor público da n0](https://docs.rs/iroh/latest/iroh/) para encontrar o outro PC e tenta uma rota direta. A sessão pode continuar pelo retransmissor com criptografia de ponta a ponta. Esse serviço pode observar dados de conexão, como IP, identificador de rede e volume de tráfego. O encontro inicial depende da disponibilidade desse retransmissor. Capacidade e latência variam por rota. O modo VPN não usa esse serviço.
+
+### Quando alguém aparece offline
+
+Abra **Ver diagnóstico** no pedido de entrada ou **Configurações → Diagnóstico**. Confira a última etapa da conexão, a rota de cada amigo conectado e a latência, quando disponível. O Windows pode mostrar uma regra de firewall aplicável mesmo que outra restrição impeça a conexão. O Sincro apenas consulta as regras.
+
+Em **Ver relatório**, revise o resumo das últimas oito tentativas em até 15 minutos. Use **Copiar** para colar numa conversa privada ou **Salvar na pasta de registros** para gerar um JSON. Os relatórios não são enviados automaticamente. O código temporário de um convite de internet ajuda a comparar os dois lados quando o pedido chega ao dono. Guarde os arquivos de identidade e os logs completos no seu PC.
 
 ## Convites e grupos na 0.3.4
 
@@ -51,7 +68,7 @@ Os bichinhos agora identificam grupos e amigos. Na barra à esquerda, a casa lev
 ## Instalação no Windows
 
 1. Baixe o [executável portátil](https://github.com/GabrielMeurer001/Sincro/releases/latest/download/sincro.exe) e guarde-o em uma pasta onde sua conta possa gravar. Se preferir o ZIP com guia e licenças, extraia os arquivos antes de abrir.
-2. Instale o [Radmin VPN](https://www.radmin-vpn.com/) em cada PC e conecte todos à mesma rede. Compartilhe a senha da rede em particular.
+2. Apenas para o modo VPN, instale o [Radmin VPN](https://www.radmin-vpn.com/) em cada PC e conecte todos à mesma rede. Compartilhe a senha da rede em particular.
 3. Abra **sincro.exe** com dois cliques. O programa já vem compilado com o runtime do Visual C++ incorporado. No Windows 11 N, instale também o [Media Feature Pack da Microsoft](https://support.microsoft.com/pt-br/windows/experience/platform-variants/media-feature-pack-for-windows-n).
 
 Cada usuário tem uma identidade própria em `%LOCALAPPDATA%\Sincro`. Distribua só o executável ou o ZIP. Guarde os arquivos de identidade e configuração no PC de origem.
@@ -78,14 +95,14 @@ Clique na **casa** na barra lateral. Isso encerra a transmissão ou a reproduç�
 
 ![Início com os grupos Amigos e Faculdade à esquerda e as opções de criar e entrar à direita](media/grupos.png)
 
-O Sincro mantém um grupo ativo por vez e reabre o último ao iniciar. Para começar na lista, volte ao início antes de fechar. Se precisar mudar de rede, faça isso no Radmin VPN.
+O Sincro mantém um grupo ativo por vez e reabre o último ao iniciar. Para começar na lista, volte ao início antes de fechar. Se precisar mudar de rede virtual no modo VPN, faça isso no Radmin VPN.
 
 ## Apagar um grupo
 
 Clique na **casa** e depois na lixeira ao lado do grupo. Confira o nome, os membros e o identificador antes de confirmar.
 
 - **Apagar deste PC** remove só a cópia local. Um membro pode voltar com um convite. Se você é o dono, apagar sua cópia também tira seu acesso à administração desse grupo.
-- **Encerrar para todos** aparece apenas para o dono. Marque a opção e confirme para encerrar definitivamente. Mantenha o Sincro aberto na VPN. Cada membro recebe o aviso quando tenta se reconectar ao dono ou a outro PC que já recebeu a decisão. Até lá, uma cópia offline pode continuar visível e utilizável. Atualizem todos os PCs para a versão 0.3.4 ou posterior.
+- **Encerrar para todos** aparece apenas para o dono. Marque a opção e confirme para encerrar definitivamente. Mantenha o Sincro aberto no mesmo modo de conexão dos amigos. Cada membro recebe o aviso quando tenta se reconectar ao dono ou a outro PC que já recebeu a decisão. Até lá, uma cópia offline pode continuar visível e utilizável. Atualizem todos os PCs para a versão 0.3.4 ou posterior.
 
 O Sincro guarda o aviso assinado e as chaves públicas dos contatos para propagar o encerramento e bloquear convites antigos. A rede do Radmin e os outros grupos são preservados.
 
@@ -111,8 +128,8 @@ Para evitar retorno, o Sincro silencia as outras transmissões enquanto você en
 | Aba | O que conferir |
 | --- | --- |
 | **Perfil** | Apelido, qualidade padrão, código de identificação, versão e atualizações. |
-| **Rede** | O Sincro procura o adaptador do Radmin e tenta reencontrar membros aprovados. Escolha o adaptador se houver mais de um. Se a descoberta falhar, use **Conectar por IP** com o endereço do amigo no Radmin. |
-| **Diagnóstico** | Confira os recursos H.264 disponíveis para enviar e receber vídeo. Se a transmissão travar, experimente 720p a 30 FPS. |
+| **Rede** | Escolha Internet ou Radmin VPN por grupo. No modo VPN, o Sincro procura o adaptador do Radmin e tenta reencontrar membros aprovados. Escolha o adaptador se houver mais de um. Se a descoberta falhar, use **Conectar por IP** com o endereço do amigo no Radmin. |
+| **Diagnóstico** | Consulte a saúde da conexão e exporte o relatório local. Confira os recursos H.264 disponíveis para enviar e receber vídeo. Se a transmissão travar, experimente 720p a 30 FPS. |
 
 **Salvar** aplica as alterações. **Cancelar** desfaz as edições pendentes. A escolha do adaptador de rede entra em vigor imediatamente.
 

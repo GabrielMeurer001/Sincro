@@ -17,7 +17,8 @@ pub fn launch() -> io::Result<Option<File>> {
 
 fn valid(link: &str) -> bool {
     link.len() <= 2100
-        && link.starts_with(InviteToken::LINK_PREFIX)
+        && (link.starts_with(InviteToken::LINK_PREFIX)
+            || link.starts_with(InviteToken::INTERNET_LINK))
         && InviteToken::decode_string(link).is_ok()
 }
 
@@ -95,8 +96,10 @@ mod tests {
             group_name: "Amigos".into(),
             owner_id: sincro_protocol::PeerId::from_public_key(&[1; 32]),
             owner_public_key: [1; 32],
-            bootstrap_addr: "26.1.2.3:45451".parse().unwrap(),
-            tcp_fallback_port: 45452,
+            route: sincro_protocol::InviteRoute::Vpn {
+                addr: "26.1.2.3:45451".parse().unwrap(),
+                tcp_port: 45452,
+            },
         };
         let link = token.link().unwrap();
         assert!(start(&dir, Some(&link)).unwrap().is_none());

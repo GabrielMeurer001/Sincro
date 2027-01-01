@@ -30,6 +30,9 @@ tokio.workspace = true
 tracing.workspace = true
 uuid.workspace = true
 
+[dev-dependencies]
+sincro-net = { workspace = true, features = ["test-loopback"] }
+
 [build-dependencies]
 tauri-winres = "0.3.7"
 

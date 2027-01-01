@@ -3,20 +3,31 @@ Windows 11 x64
 
 1. Extraia o ZIP. Guarde sincro.exe em uma pasta onde sua conta possa gravar.
    Abra o programa com dois cliques. Ele já vem compilado.
-2. Instale o Radmin VPN em cada PC e conecte os amigos à mesma rede.
-   https://www.radmin-vpn.com/
+2. Ao criar o grupo, escolha a conexão.
+   Internet (Iroh) · todos precisam da 0.4.0 ou posterior. O serviço público
+   da n0 ajuda os PCs a se encontrar. A conexão é direta quando possível.
+   Se necessário, o serviço retransmite dados criptografados. O encontro
+   inicial depende da disponibilidade desse serviço.
+   Radmin VPN · instale https://www.radmin-vpn.com/ em cada PC e entre
+   na mesma rede. Grupos antigos permanecem nesse modo.
 3. Quem cria o grupo usa Convidar amigos e Copiar link. Mantenha o grupo aberto.
    Os amigos colam o link ou o código em Entrar com convite. O dono aprova
-   cada novo membro. Se necessário, confira o Radmin e use Tentar de novo.
+   cada novo membro. Confira a identificação do dono e o modo antes de entrar.
    Para abrir links sincro:// diretamente, use Configurações > Perfil >
    Ativar links no Windows. A entrada só ocorre depois da confirmação.
 4. Entrem na mesma sala. Uma pessoa escolhe Compartilhar tela e confirma a fonte.
    Os outros clicam para assistir.
 5. Para mudar de grupo, clique no ícone da casa e escolha um dos grupos salvos.
-   As redes do Radmin são gerenciadas pelo próprio Radmin.
+   Para mudar de conexão, use Configurações > Rede dentro do grupo.
+   Salvar a alteração encerra a transmissão. Envie um novo convite.
+   A escolha é local e todos devem usar o mesmo modo.
 6. A lixeira ao lado do grupo apaga a cópia deste PC. Só o dono pode marcar
    Encerrar para todos. A decisão é definitiva e chega aos amigos quando
-   se reconectam pela VPN a um PC que já recebeu o aviso. Atualize todos os PCs.
+   se reconectam no mesmo modo a um PC que já recebeu o aviso.
+
+Se a entrada falhar, clique em Ver diagnóstico. Em Configurações > Diagnóstico,
+use Ver relatório e depois Copiar ou Salvar na pasta de registros. O resumo
+fica local. Envie apenas o relatório revisado, nunca a pasta de dados inteira.
 
 Se a VPN não aparecer, confira o adaptador em Configurações.
 Se um amigo já aprovado aparecer offline, atualizem os dois PCs. O dono abre o

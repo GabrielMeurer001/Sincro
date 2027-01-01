@@ -49,6 +49,131 @@ pub struct NetworkAdapterInfo {
 pub struct VpnProvider;
 
 impl VpnProvider {
+    /// Queries only rules specific to this executable. A matching rule cannot prove reachability.
+    #[cfg(windows)]
+    pub fn firewall_status(adapter: &str, quic: u16, tcp: u16, discovery: u16) -> String {
+        use std::os::windows::process::CommandExt;
+        use std::process::Stdio;
+        use std::time::{Duration, Instant};
+        use windows::Win32::System::Com::CoTaskMemFree;
+        use windows::Win32::UI::Shell::{FOLDERID_System, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+
+        const UNKNOWN: &str = "Firewall · Não foi possível verificar as regras.";
+        const CHECK: &str = r#"
+$ErrorActionPreference = 'Stop'
+$WarningPreference = 'SilentlyContinue'
+$profiles = @(Get-NetConnectionProfile | Where-Object InterfaceAlias -eq $env:SINCRO_INTERFACE)
+if ($profiles.Count -ne 1) { exit 1 }
+$category = [string]$profiles[0].NetworkCategory
+if ($category -eq 'DomainAuthenticated') { $category = 'Domain' }
+$policy = Get-NetFirewallProfile -Name $category -PolicyStore ActiveStore
+if ($policy.Enabled -eq 'False') { 'OFF'; exit }
+if ($policy.AllowInboundRules -eq 'False') { 'POLICY'; exit }
+$rules = Get-NetFirewallApplicationFilter -PolicyStore ActiveStore |
+    Where-Object Program -eq $env:SINCRO_EXE | Get-NetFirewallRule |
+    Where-Object { $_.Enabled -eq 'True' -and $_.Direction -eq 'Inbound' -and
+        ($_.Profile -eq 'Any' -or ([string]$_.Profile -split ',\s*') -contains $category) }
+$state = @{ UDP = @{}; TCP = @{} }
+foreach ($rule in $rules) {
+    $aliases = ($rule | Get-NetFirewallInterfaceFilter).InterfaceAlias
+    if ($aliases -notcontains 'Any' -and $aliases -notcontains $env:SINCRO_INTERFACE) { continue }
+    $filter = $rule | Get-NetFirewallPortFilter
+    foreach ($protocol in 'UDP','TCP') {
+        if ($filter.Protocol -notin @('Any', $protocol)) { continue }
+        foreach ($port in $env:SINCRO_PORTS -split ',') {
+            if ($filter.LocalPort -notcontains 'Any' -and $filter.LocalPort -notcontains $port) { continue }
+            if ($state[$protocol][$port] -ne 'Block') { $state[$protocol][$port] = [string]$rule.Action }
+        }
+    }
+}
+$q, $t, $d = $env:SINCRO_PORTS -split ','
+"$($state.UDP[$q])|$($state.TCP[$t])|$($state.UDP[$d])"
+"#;
+        let Ok(exe) = std::env::current_exe() else {
+            return UNKNOWN.into();
+        };
+        // SAFETY: the system folder path is copied before freeing the shell allocation once.
+        let system = unsafe {
+            let Ok(ptr) = SHGetKnownFolderPath(&FOLDERID_System, KF_FLAG_DEFAULT, None) else {
+                return UNKNOWN.into();
+            };
+            let path = ptr.to_string().map(PathBuf::from);
+            CoTaskMemFree(Some(ptr.0.cast()));
+            path
+        };
+        let Ok(system) = system else {
+            return UNKNOWN.into();
+        };
+        let powershell = system.join(r"WindowsPowerShell\v1.0");
+        // Pass data as environment values, never as PowerShell source or wildcard patterns.
+        let Ok(mut child) = Command::new(powershell.join("powershell.exe"))
+            .args([
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                CHECK,
+            ])
+            .env("PSModulePath", powershell.join("Modules"))
+            .env("SINCRO_INTERFACE", adapter)
+            .env("SINCRO_EXE", exe)
+            .env("SINCRO_PORTS", format!("{quic},{tcp},{discovery}"))
+            .creation_flags(0x08000000)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .stdout(Stdio::piped())
+            .spawn()
+        else {
+            return UNKNOWN.into();
+        };
+        let start = Instant::now();
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) if start.elapsed() < Duration::from_secs(12) => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return UNKNOWN.into();
+                }
+            }
+        }
+        let Ok(out) = child.wait_with_output() else {
+            return UNKNOWN.into();
+        };
+        if !out.status.success() {
+            return UNKNOWN.into();
+        }
+        match String::from_utf8_lossy(&out.stdout).trim() {
+            "OFF" => "Firewall · Desativado neste perfil.".into(),
+            "POLICY" => "Firewall · O perfil ignora regras de entrada.".into(),
+            result => {
+                let mut entries = result.split('|');
+                let mut checks = vec![];
+                for (label, port) in [("QUIC", quic), ("TCP", tcp), ("Descoberta", discovery)] {
+                    let state = match entries.next() {
+                        Some("Allow") => "permissão",
+                        Some("Block") => "possível bloqueio",
+                        Some("") => "sem regra específica",
+                        _ => return UNKNOWN.into(),
+                    };
+                    if port != 0 {
+                        checks.push(format!("{label} {port} · {state}"));
+                    }
+                }
+                if checks.is_empty() || entries.next().is_some() {
+                    return UNKNOWN.into();
+                }
+                format!(
+                    "Regras do firewall para este executável · {}",
+                    checks.join(" / ")
+                )
+            }
+        }
+    }
+
     /// Detects Radmin VPN via standard Windows uninstall metadata and verified install paths.
     /// Never searches arbitrary executables on PATH and never reads private Radmin config files.
     pub fn inspect_installation(custom_path: Option<&str>) -> RadminInstallInfo {
@@ -114,6 +239,37 @@ impl VpnProvider {
         #[cfg(not(windows))]
         {
             Ok(Vec::new())
+        }
+    }
+
+    /// Consult the Windows route table without sending any network packets.
+    pub fn internet_ipv4(adapters: &[NetworkAdapterInfo]) -> Option<Ipv4Addr> {
+        #[cfg(windows)]
+        {
+            use windows::Win32::NetworkManagement::{
+                IpHelper::{ConvertInterfaceIndexToLuid, GetBestInterface},
+                Ndis::NET_LUID_LH,
+            };
+            let mut index = 0;
+            let mut luid = NET_LUID_LH::default();
+            // SAFETY: both outputs are initialized stack values, valid for these synchronous calls.
+            let id = unsafe {
+                if GetBestInterface(u32::from_ne_bytes([1, 1, 1, 1]), &mut index) != 0
+                    || ConvertInterfaceIndexToLuid(index, &mut luid).is_err()
+                {
+                    return None;
+                }
+                luid.Value
+            };
+            adapters
+                .iter()
+                .find(|a| a.luid == id && a.is_up && !a.looks_like_vpn)
+                .map(|a| a.ipv4)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = adapters;
+            None
         }
     }
 

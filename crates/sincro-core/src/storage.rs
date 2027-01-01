@@ -68,6 +68,8 @@ pub struct AppSettings {
     pub tcp_fallback_port: u16,
     pub enable_udp_discovery: bool,
     pub capture_cursor: bool,
+    #[serde(default)]
+    pub internet_groups: std::collections::BTreeSet<sincro_protocol::GroupId>,
 }
 
 impl Default for AppSettings {
@@ -86,6 +88,7 @@ impl Default for AppSettings {
             tcp_fallback_port: DEFAULT_TCP_FALLBACK_PORT,
             enable_udp_discovery: true,
             capture_cursor: true,
+            internet_groups: Default::default(),
         }
     }
 }
@@ -467,6 +470,24 @@ mod tests {
             second.body.group_id
         );
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn old_settings_keep_vpn_until_each_group_opts_in() {
+        let mut old = serde_json::to_value(AppSettings::default()).unwrap();
+        old.as_object_mut().unwrap().remove("internet_groups");
+        let mut settings: AppSettings = serde_json::from_value(old).unwrap();
+        assert!(settings.internet_groups.is_empty());
+        let group = sincro_protocol::GroupId::new_v4();
+        settings.internet_groups.insert(group);
+        let restored: AppSettings =
+            serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();
+        assert!(restored.internet_groups.contains(&group));
+        assert!(
+            !restored
+                .internet_groups
+                .contains(&sincro_protocol::GroupId::new_v4())
+        );
     }
 
     #[test]

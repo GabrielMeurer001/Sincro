@@ -1,3 +1,4 @@
+use crate::diagnostics::{Diagnostics, Stage};
 use crate::video_view::VideoSlot;
 use bytes::Bytes;
 use ed25519_dalek::SigningKey;
@@ -9,8 +10,8 @@ use sincro_core::{
 use sincro_net::{NetCommand, NetConfig, NetEvent, PeerNode};
 use sincro_protocol::control::{ControlMessage, PeerEndpointInfo, RoomParticipantInfo};
 use sincro_protocol::{
-    GroupId, InviteToken, MIN_KEYFRAME_INTERVAL_MS, PROTOCOL_MAJOR, PROTOCOL_MINOR, PeerId, RoomId,
-    SignedGroupManifest, StreamId, StreamInfo, VideoPreset,
+    GroupId, InviteRoute, InviteToken, MIN_KEYFRAME_INTERVAL_MS, PROTOCOL_MAJOR, PROTOCOL_MINOR,
+    PeerId, RoomId, SignedGroupManifest, StreamId, StreamInfo, VideoPreset,
 };
 use sincro_win::{
     CaptureSession, CaptureSource, H264Decoder, H264Encoder, MftDescriptor, NetworkAdapterInfo,
@@ -206,6 +207,7 @@ impl Drop for DecoderWorker {
 #[derive(PartialEq, Clone, Copy)]
 pub enum JoinStatus {
     Connecting,
+    Queued,
     Sent,
     Received,
     Failed,
@@ -224,6 +226,14 @@ pub struct AppController {
     pub adapters: Vec<NetworkAdapterInfo>,
     pub active_adapter: Option<NetworkAdapterInfo>,
     pub vpn_state: VpnState,
+    pub diagnostics: Diagnostics,
+    pub firewall_check: Option<JoinHandle<(Ipv4Addr, String)>>,
+    pub internet: bool,
+    pub routes: BTreeMap<PeerId, &'static str>,
+    pub join_error: &'static str,
+    internet_ip: Option<Ipv4Addr>,
+    attempt: u64,
+    attempts: BTreeMap<PeerId, u64>,
     pub available_encoders: LazyLock<Vec<MftDescriptor>>,
     pub available_decoders: LazyLock<Vec<MftDescriptor>>,
     pub video_slot: Arc<VideoSlot>,
@@ -264,15 +274,14 @@ impl AppController {
         let mut controller = Self::load(store)?;
         controller._log_guard = sincro_core::init_logging(&controller.store.logs_dir());
 
-        if controller.settings.launch_radmin_on_start
+        if !controller.internet
+            && controller.settings.launch_radmin_on_start
             && controller.radmin_info.installed
             && !controller.radmin_info.running
         {
             let _ = controller.launch_radmin();
         }
-        if (controller.core.manifest.is_some() || controller.has_closure_contacts())
-            && controller.active_adapter.is_some()
-        {
+        if controller.core.manifest.is_some() || controller.has_closure_contacts() {
             controller.restart_network();
         }
         Ok(controller)
@@ -336,7 +345,16 @@ impl AppController {
             }
         }
 
-        Self::restore_endpoints(&mut core, stored_peers.as_ref());
+        let internet = core
+            .group_id()
+            .is_some_and(|id| settings.internet_groups.contains(&id))
+            || (core.manifest.is_none()
+                && closed_groups
+                    .iter()
+                    .any(|c| settings.internet_groups.contains(&c.proof.body.group_id)));
+        if !internet {
+            Self::restore_endpoints(&mut core, stored_peers.as_ref());
+        }
 
         let radmin_info = VpnProvider::inspect_installation(settings.radmin_custom_path.as_deref());
         let adapters = VpnProvider::enumerate_adapters().unwrap_or_default();
@@ -361,7 +379,15 @@ impl AppController {
             stored_peers,
             core,
             radmin_info,
+            internet_ip: VpnProvider::internet_ipv4(&adapters),
             adapters,
+            internet,
+            diagnostics: Diagnostics::default(),
+            firewall_check: None,
+            join_error: "",
+            routes: BTreeMap::new(),
+            attempt: 0,
+            attempts: BTreeMap::new(),
             active_adapter,
             vpn_state,
             available_encoders: LazyLock::new(|| list_h264_encoders().unwrap_or_default()),
@@ -440,7 +466,7 @@ impl AppController {
     }
 
     pub fn refresh_vpn(&mut self) {
-        let prev_ip = self.active_adapter.as_ref().map(|a| a.ipv4);
+        let prev_ip = self.bind_ip();
         self.radmin_info =
             VpnProvider::inspect_installation(self.settings.radmin_custom_path.as_deref());
         self.adapters = VpnProvider::enumerate_adapters().unwrap_or_default();
@@ -450,29 +476,154 @@ impl AppController {
             self.settings.selected_adapter_ip.as_deref(),
         )
         .cloned();
-        let new_ip = self.active_adapter.as_ref().map(|a| a.ipv4);
-        let any_online = self
-            .core
-            .peers
-            .values()
-            .any(|p| p.status == PeerStatus::Online);
+        self.internet_ip = VpnProvider::internet_ipv4(&self.adapters);
+        let new_ip = self.bind_ip();
+        let any_online = !self.internet
+            && self
+                .core
+                .peers
+                .values()
+                .any(|p| p.status == PeerStatus::Online);
         self.vpn_state =
             VpnProvider::compute_state(&self.radmin_info, self.active_adapter.as_ref(), any_online);
 
-        if prev_ip != new_ip {
-            if new_ip.is_none() {
-                // VPN/adapter disappeared: stop local capture immediately and never auto-resume!
-                self.stop_local_share_internal(false);
-                self.core.on_vpn_disconnected();
-                self.shutdown_network();
-                self.push_toast(
-                    "Adaptador VPN desconectado. Transmissão interrompida por segurança.",
-                    true,
-                );
+        if prev_ip != new_ip
+            && (self.core.manifest.is_some()
+                || self.pending_invite_sent.is_some()
+                || self.has_closure_contacts())
+        {
+            if self.core.active_local_stream().is_some() {
+                self.push_toast("Rede alterada. A transmissão foi interrompida. Confirme a fonte para voltar a transmitir.",true);
+            }
+            if self.pending_invite_sent.is_some() {
+                self.retry_join();
             } else {
                 self.restart_network();
             }
         }
+    }
+
+    fn begin_attempt(&mut self, peer: Option<PeerId>, stage: Stage) {
+        self.attempt = self.attempt.wrapping_add(1);
+        if let Some(peer) = peer {
+            self.attempts.insert(peer, self.attempt);
+        }
+        self.diagnostics.record(self.attempt, self.internet, stage);
+    }
+
+    fn record(&mut self, peer: PeerId, stage: Stage) {
+        let attempt = self.attempts.get(&peer).copied().unwrap_or(self.attempt);
+        self.diagnostics.record(attempt, self.internet, stage);
+    }
+
+    pub fn bind_ip(&self) -> Option<Ipv4Addr> {
+        if self.internet {
+            self.internet_ip
+        } else {
+            self.active_adapter.as_ref().map(|a| a.ipv4)
+        }
+    }
+
+    pub fn network_status(&self) -> String {
+        if let Some(node) = &self.net {
+            if self.internet {
+                return format!(
+                    "Iroh · UDP {} · {} amigo(s) online",
+                    node.quic_addr.port(),
+                    self.core
+                        .peers
+                        .values()
+                        .filter(|p| p.status == PeerStatus::Online)
+                        .count()
+                );
+            }
+            let discovery = if !self.settings.enable_udp_discovery {
+                "desligada".into()
+            } else {
+                node.discovery_addr
+                    .map_or("indisponível".into(), |s| s.port().to_string())
+            };
+            format!(
+                "VPN · QUIC {} · TCP {} · descoberta UDP {}",
+                node.quic_addr.port(),
+                node.tcp_addr
+                    .map_or("indisponível".into(), |s| s.port().to_string()),
+                discovery
+            )
+        } else if self.bind_ip().is_none() {
+            if self.internet {
+                "Sem interface de internet disponível.".into()
+            } else {
+                self.vpn_state.label_pt()
+            }
+        } else {
+            "Sem sessão de rede ativa.".into()
+        }
+    }
+
+    pub fn check_firewall(&mut self) {
+        let Some(adapter) = &self.active_adapter else {
+            return;
+        };
+        if self.internet || self.firewall_check.is_some() || adapter.ipv4.is_loopback() {
+            return;
+        }
+        let name = adapter.friendly_name.clone();
+        let ip = adapter.ipv4;
+        let s = &self.settings;
+        let (quic, tcp, udp) = (
+            s.quic_port,
+            s.tcp_fallback_port,
+            if s.enable_udp_discovery {
+                s.discovery_port
+            } else {
+                0
+            },
+        );
+        self.diagnostics.firewall = None;
+        self.firewall_check = Some(std::thread::spawn(move || {
+            (ip, VpnProvider::firewall_status(&name, quic, tcp, udp))
+        }));
+    }
+
+    pub fn network_started(&self) -> bool {
+        self.net.is_some()
+    }
+
+    fn remember_mode(&mut self, group: GroupId) -> bool {
+        let mut new = self.settings.clone();
+        if self.internet {
+            new.internet_groups.insert(group);
+        } else {
+            new.internet_groups.remove(&group);
+        }
+        if let Err(err) = self.store.save_settings(&new) {
+            self.push_toast(format!("Falha ao salvar modo de conexão: {err}"), true);
+            return false;
+        }
+        self.settings = new;
+        true
+    }
+
+    pub fn switch_network(&mut self, internet: bool) {
+        let Some(group) = self.core.group_id() else {
+            return;
+        };
+        if self.internet == internet {
+            return;
+        }
+        self.internet = internet;
+        if !self.remember_mode(group) {
+            self.internet = !internet;
+            return;
+        }
+        for p in self.core.peers.values_mut() {
+            p.endpoint = None;
+        }
+        if !internet {
+            Self::restore_endpoints(&mut self.core, self.stored_peers.as_ref());
+        }
+        self.restart_network();
     }
 
     pub fn select_adapter_manually(&mut self, adapter: NetworkAdapterInfo) {
@@ -507,14 +658,25 @@ impl AppController {
     }
 
     pub fn restart_network(&mut self) {
+        if self.net.is_some() {
+            self.stop_local_share_internal(false);
+            self.stop_viewing();
+            self.core.on_network_disconnected();
+            self.core.pending_applicants.clear();
+        }
         self.shutdown_network();
-        let Some(adapter) = &self.active_adapter else {
+        self.diagnostics.firewall = None;
+        self.begin_attempt(None, Stage::Starting);
+        let Some(ip) = self.bind_ip() else {
+            self.diagnostics
+                .record(self.attempt, self.internet, Stage::AdapterMissing);
+            self.push_toast(self.network_status(), true);
             return;
         };
         let approved_keys = self.approved_public_keys();
         let allow_applicants = self.core.is_owner();
         let cfg = NetConfig {
-            bind_ip: adapter.ipv4,
+            bind_ip: ip,
             quic_port: self.settings.quic_port,
             tcp_fallback_port: self.settings.tcp_fallback_port,
             discovery_port: self.settings.discovery_port,
@@ -529,9 +691,21 @@ impl AppController {
                 return;
             }
         };
-        match rt.block_on(PeerNode::start(key, cfg, approved_keys, allow_applicants)) {
+        let result = if self.internet {
+            rt.block_on(PeerNode::start_iroh(
+                key,
+                ip,
+                approved_keys,
+                allow_applicants,
+            ))
+        } else {
+            rt.block_on(PeerNode::start(key, cfg, approved_keys, allow_applicants))
+        };
+        match result {
             Ok(node) => {
-                tracing::info!("Rede QUIC ativa no adaptador VPN");
+                self.diagnostics
+                    .record(self.attempt, self.internet, Stage::PortsReady);
+                tracing::info!(internet = self.internet, "Transporte local iniciado");
                 self.net_cmd = Some(node.command_sender());
                 self.sync_closure_contacts();
                 self.rt = Some(rt);
@@ -539,11 +713,15 @@ impl AppController {
                 self.connect_known_peers();
             }
             Err(e) => {
-                self.vpn_state = VpnState::Error(e.to_string());
+                self.diagnostics
+                    .record(self.attempt, self.internet, Stage::BindFailed);
+                if !self.internet {
+                    self.vpn_state = VpnState::Error(e.to_string());
+                }
                 self.push_toast(
                     format!(
                         "Não foi possível abrir portas em {}: {e}. Verifique se outra instância está rodando ou ajuste as portas em Configurações.",
-                        adapter.ipv4
+                        ip
                     ),
                     true,
                 );
@@ -556,6 +734,11 @@ impl AppController {
             let _ = cmd.try_send(NetCommand::Shutdown);
         }
         self.net = None;
+        self.routes.clear();
+        self.attempts.clear();
+        self.reconnect_backoff.clear();
+        self.pending_pings.clear();
+        self.opus_peers.clear();
         // End listeners and outstanding connections before binding another group.
         if let Some(rt) = self.rt.take() {
             rt.shutdown_timeout(Duration::from_secs(1));
@@ -570,9 +753,17 @@ impl AppController {
             .unwrap_or_default()
     }
 
+    fn closures_in_mode(&self) -> impl Iterator<Item = &ClosedGroup> {
+        self.closed_groups.iter().filter(|c| {
+            self.settings
+                .internet_groups
+                .contains(&c.proof.body.group_id)
+                == self.internet
+        })
+    }
+
     fn has_closure_contacts(&self) -> bool {
-        self.closed_groups
-            .iter()
+        self.closures_in_mode()
             .flat_map(|c| &c.contacts)
             .any(|k| *k != self.core.local_public_key)
     }
@@ -580,8 +771,7 @@ impl AppController {
     fn sync_closure_contacts(&self) {
         if let Some(cmd) = &self.net_cmd {
             let keys = self
-                .closed_groups
-                .iter()
+                .closures_in_mode()
                 .flat_map(|c| &c.contacts)
                 .copied()
                 .filter(|key| *key != self.core.local_public_key)
@@ -678,6 +868,7 @@ impl AppController {
         match result {
             Err(err) => self.push_toast(format!("Não foi possível apagar o grupo. {err}"), true),
             Ok(()) if everyone => {
+                self.internet = self.settings.internet_groups.contains(&id);
                 if self.has_closure_contacts() {
                     self.restart_network();
                 }
@@ -740,7 +931,10 @@ impl AppController {
             self.push_toast(format!("Não foi possível abrir o grupo: {err}"), true);
             return;
         }
-        Self::restore_endpoints(&mut core, self.stored_peers.as_ref());
+        self.internet = self.settings.internet_groups.contains(&group.body.group_id);
+        if !self.internet {
+            Self::restore_endpoints(&mut core, self.stored_peers.as_ref());
+        }
         self.pending_invite_sent = None;
         self.core = core;
         self.saved_groups.clear();
@@ -755,8 +949,14 @@ impl AppController {
             .create_new_group(group_name, &self.signing_key, Self::now_unix())
         {
             Ok(manifest) => {
-                let _ = self.store.save_settings(&self.settings);
-                let _ = self.store.save_group(&manifest);
+                if !self.remember_mode(manifest.body.group_id) {
+                    self.core.manifest = None;
+                    self.core.phase = AppPhase::SetupRequired;
+                    return;
+                }
+                if let Err(e) = self.store.save_group(&manifest) {
+                    self.push_toast(format!("Falha ao guardar o grupo. {e}"), true);
+                }
                 self.pending_invite_sent = None;
                 self.saved_groups.clear();
                 self.restart_network();
@@ -785,16 +985,24 @@ impl AppController {
         let node = self
             .net
             .as_ref()
-            .ok_or("Conecte o Sincro à VPN para convidar.")?;
-        let (bootstrap_addr, tcp_fallback_port) = if self.core.is_owner() {
-            (node.quic_addr, self.tcp_listen_port())
+            .ok_or("Conecte o Sincro à rede para convidar.")?;
+        let route = if self.internet {
+            InviteRoute::Iroh {
+                reference: uuid::Uuid::new_v4(),
+                issued: Self::now_unix(),
+            }
         } else {
-            self.core
-                .peers
-                .get(&manifest.body.owner_id)
-                .filter(|p| p.status == PeerStatus::Online)
-                .and_then(|p| p.endpoint.map(|ep| (ep, p.tcp_port)))
-                .ok_or("O dono precisa abrir este grupo para receber pedidos.")?
+            let (addr, tcp_port) = if self.core.is_owner() {
+                (node.quic_addr, self.tcp_listen_port())
+            } else {
+                self.core
+                    .peers
+                    .get(&manifest.body.owner_id)
+                    .filter(|p| p.status == PeerStatus::Online)
+                    .and_then(|p| p.endpoint.map(|ep| (ep, p.tcp_port)))
+                    .ok_or("O dono precisa abrir este grupo para receber pedidos.")?
+            };
+            InviteRoute::Vpn { addr, tcp_port }
         };
         Ok(InviteToken {
             version: PROTOCOL_MAJOR,
@@ -802,8 +1010,7 @@ impl AppController {
             group_name: manifest.body.group_name.clone(),
             owner_id: manifest.body.owner_id,
             owner_public_key: manifest.body.owner_public_key,
-            bootstrap_addr,
-            tcp_fallback_port,
+            route,
         })
     }
 
@@ -845,6 +1052,7 @@ impl AppController {
         self.settings.nickname = nickname.clone();
         self.core.local_nickname = nickname;
         let _ = self.store.save_settings(&self.settings);
+        self.internet = matches!(token.route, InviteRoute::Iroh { .. });
         self.pending_invite_sent = Some(token);
         self.retry_join();
     }
@@ -856,24 +1064,64 @@ impl AppController {
         };
         self.join_started = Instant::now();
         self.join_status = JoinStatus::Connecting;
-        let Some(cmd) = &self.net_cmd else {
-            self.join_status = JoinStatus::Failed;
-            return;
+        self.join_error = "";
+        let (owner, key, route) = (token.owner_id, token.owner_public_key, token.route);
+        self.begin_attempt(Some(owner), Stage::Invite);
+        let command = match route {
+            InviteRoute::Vpn { addr, tcp_port } => NetCommand::ConnectPeer {
+                addr,
+                expected_key: Some(key),
+                tcp_fallback: Some(SocketAddr::new(addr.ip(), tcp_port)),
+            },
+            InviteRoute::Iroh { reference, issued } => {
+                self.diagnostics.correlate(self.attempt, reference, issued);
+                NetCommand::ConnectIroh { expected_key: key }
+            }
         };
-        let tcp_addr = SocketAddr::new(token.bootstrap_addr.ip(), token.tcp_fallback_port);
-        if cmd
-            .try_send(NetCommand::ConnectPeer {
-                addr: token.bootstrap_addr,
-                expected_key: Some(token.owner_public_key),
-                tcp_fallback: Some(tcp_addr),
-            })
-            .is_err()
+        if self.net_cmd.is_none() {
+            self.join_status = JoinStatus::Failed;
+            self.join_error = if self.internet {
+                "O transporte Iroh não iniciou. Confira a conexão com a internet."
+            } else {
+                "A rede VPN não iniciou. Confira o adaptador e as portas."
+            };
+        } else if !self.submit(command) {
+            self.fail_invite(
+                owner,
+                Stage::QueueFailed,
+                "O pedido não entrou na fila de conexão. Tente de novo.",
+            );
+        } else {
+            self.record(owner, Stage::Connecting);
+        }
+    }
+
+    fn submit(&self, command: NetCommand) -> bool {
+        self.net_cmd
+            .as_ref()
+            .is_some_and(|cmd| cmd.try_send(command).is_ok())
+    }
+
+    fn fail_invite(&mut self, peer: PeerId, stage: Stage, reason: &'static str) {
+        self.record(peer, stage);
+        if self
+            .pending_invite_sent
+            .as_ref()
+            .is_some_and(|t| t.owner_id == peer)
+            && self.join_status != JoinStatus::Failed
         {
             self.join_status = JoinStatus::Failed;
+            self.join_error = reason;
+            if matches!(stage, Stage::Unreachable | Stage::Timeout) {
+                self.check_firewall();
+            }
         }
     }
 
     pub fn connect_manual_ip(&mut self, ip_text: &str) {
+        if self.internet {
+            return;
+        }
         let trimmed = ip_text.trim();
         let addr: SocketAddr = if trimmed.contains(':') {
             match trimmed.parse() {
@@ -895,42 +1143,75 @@ impl AppController {
                 }
             }
         };
-        let Some(cmd) = &self.net_cmd else {
-            self.push_toast(
-                "Rede local inativa. Selecione o adaptador VPN primeiro.",
-                true,
-            );
-            return;
-        };
+        self.begin_attempt(None, Stage::Manual);
         let tcp_fallback = SocketAddr::new(addr.ip(), self.settings.tcp_fallback_port);
-        let _ = cmd.try_send(NetCommand::ConnectPeer {
+        if self.submit(NetCommand::ConnectPeer {
             addr,
             expected_key: None,
             tcp_fallback: Some(tcp_fallback),
-        });
-        self.push_toast(format!("Tentando conexão autenticada com {addr}..."), false);
+        }) {
+            self.push_toast("Tentando conexão autenticada…", false);
+        } else {
+            self.diagnostics
+                .record(self.attempt, false, Stage::QueueFailed);
+            self.push_toast("Rede inativa ou fila indisponível.", true);
+        }
     }
 
-    pub fn connect_known_peers(&self) {
-        let Some(cmd) = &self.net_cmd else {
+    fn connect_known_peers(&mut self) {
+        if self.net_cmd.is_none() {
             return;
-        };
-        let Some(manifest) = &self.core.manifest else {
-            return;
-        };
-        for peer in self.core.peers.values() {
-            if peer.status == PeerStatus::Online {
+        }
+        let now = Instant::now();
+        let targets: Vec<_> = self
+            .core
+            .peers
+            .values()
+            .filter(|p| p.status == PeerStatus::Offline && (self.internet || p.endpoint.is_some()))
+            .filter(|p| {
+                self.reconnect_backoff
+                    .get(&p.peer_id)
+                    .is_none_or(|(due, _)| now >= *due)
+            })
+            .map(|p| (p.peer_id, p.endpoint, p.tcp_port))
+            .collect();
+        for (peer, addr, tcp_port) in targets {
+            let Some(key) = self
+                .core
+                .manifest
+                .as_ref()
+                .and_then(|m| m.member_public_key(peer))
+            else {
                 continue;
-            }
-            if let Some(addr) = peer.endpoint {
-                let expected = manifest.member_public_key(peer.peer_id);
-                let tcp = SocketAddr::new(addr.ip(), peer.tcp_port);
-                let _ = cmd.try_send(NetCommand::ConnectPeer {
+            };
+            let cmd = if self.internet {
+                NetCommand::ConnectIroh { expected_key: key }
+            } else if let Some(addr) = addr {
+                NetCommand::ConnectPeer {
                     addr,
-                    expected_key: expected,
-                    tcp_fallback: Some(tcp),
-                });
+                    expected_key: Some(key),
+                    tcp_fallback: Some(SocketAddr::new(addr.ip(), tcp_port)),
+                }
+            } else {
+                continue;
+            };
+            self.begin_attempt(Some(peer), Stage::Reconnect);
+            if !self.submit(cmd) {
+                self.record(peer, Stage::QueueFailed);
             }
+            let delay = self
+                .reconnect_backoff
+                .get(&peer)
+                .map_or(2, |(_, secs)| (secs * 2).min(15));
+            let jitter = rand::thread_rng().gen_range(0..500);
+            self.reconnect_backoff.insert(
+                peer,
+                (
+                    // Keep a second dial from overlapping an outstanding handshake.
+                    now + Duration::from_secs(15) + Duration::from_millis(jitter),
+                    delay,
+                ),
+            );
         }
     }
 
@@ -947,6 +1228,7 @@ impl AppController {
         ) {
             Ok(manifest) => {
                 let _ = self.store.save_group(&manifest);
+                self.record(peer_id, Stage::Approved);
                 self.sync_network_trust();
                 self.sync_publisher_subscribers();
                 if let Some(cmd) = &self.net_cmd {
@@ -973,6 +1255,7 @@ impl AppController {
     }
 
     pub fn reject_applicant(&mut self, peer_id: PeerId) {
+        self.record(peer_id, Stage::Rejected);
         self.core.pending_applicants.remove(&peer_id);
         if let Some(cmd) = &self.net_cmd {
             let _ = cmd.try_send(NetCommand::DisconnectPeer {
@@ -1531,6 +1814,22 @@ impl AppController {
         });
     }
 
+    fn stop_if_isolated(&mut self) {
+        if self.core.active_local_stream().is_some()
+            && self
+                .core
+                .peers
+                .values()
+                .all(|p| p.status == PeerStatus::Offline)
+        {
+            self.stop_local_share_internal(false);
+            self.push_toast(
+                "Todos os amigos desconectaram. Confirme a fonte para voltar a transmitir.",
+                true,
+            );
+        }
+    }
+
     fn sync_publisher_subscribers(&self) {
         if let Some(pub_h) = &self.publisher
             && let Ok(mut g) = pub_h.subscribers.lock()
@@ -1546,11 +1845,29 @@ impl AppController {
 
     /// Called on every UI frame (non-blocking) to drain network events and run periodic timers.
     pub fn poll(&mut self) {
-        if self.pending_invite_sent.is_some()
-            && matches!(self.join_status, JoinStatus::Connecting | JoinStatus::Sent)
+        if self
+            .firewall_check
+            .as_ref()
+            .is_some_and(|job| job.is_finished())
+            && let Some(job) = self.firewall_check.take()
+            && let Ok((ip, status)) = job.join()
+            && !self.internet
+            && self.bind_ip() == Some(ip)
+        {
+            self.diagnostics.firewall = Some(status);
+        }
+        if let Some(token) = &self.pending_invite_sent
+            && matches!(
+                self.join_status,
+                JoinStatus::Connecting | JoinStatus::Queued | JoinStatus::Sent
+            )
             && self.join_started.elapsed() > Duration::from_secs(15)
         {
-            self.join_status = JoinStatus::Failed;
+            self.fail_invite(token.owner_id, Stage::Timeout, match self.join_status {
+                JoinStatus::Sent => "O pedido saiu deste PC, mas não houve confirmação de recebimento.",
+                JoinStatus::Queued => "O pedido ficou na fila. Tente conectar novamente.",
+                _ => "Nenhuma conexão confirmada em 15 segundos. Confira se o dono abriu o grupo."
+            });
         }
         // Expire old toasts.
         self.toasts
@@ -1592,7 +1909,30 @@ impl AppController {
         if self.last_tick.elapsed() >= Duration::from_secs(1) {
             self.last_tick = Instant::now();
             let now_ms = self.now_ms();
+            let active: Vec<_> = self
+                .core
+                .peers
+                .values()
+                .filter(|p| p.status != PeerStatus::Offline)
+                .map(|p| p.peer_id)
+                .collect();
             let closed = self.core.tick(now_ms);
+            for peer in active {
+                if self
+                    .core
+                    .peers
+                    .get(&peer)
+                    .is_some_and(|p| p.status == PeerStatus::Offline)
+                {
+                    self.record(peer, Stage::Timeout);
+                    self.routes.remove(&peer);
+                    self.submit(NetCommand::DisconnectPeer {
+                        peer_id: peer,
+                        reason: "sem resposta".into(),
+                    });
+                    self.stop_if_isolated();
+                }
+            }
             for ev in closed {
                 self.push_toast(
                     format!("Sala '{}' encerrada: {}", ev.room_name, ev.reason),
@@ -1600,11 +1940,12 @@ impl AppController {
                 );
             }
             self.sync_publisher_subscribers();
-            let any_online = self
-                .core
-                .peers
-                .values()
-                .any(|p| p.status == PeerStatus::Online);
+            let any_online = !self.internet
+                && self
+                    .core
+                    .peers
+                    .values()
+                    .any(|p| p.status == PeerStatus::Online);
             self.vpn_state = VpnProvider::compute_state(
                 &self.radmin_info,
                 self.active_adapter.as_ref(),
@@ -1638,38 +1979,7 @@ impl AppController {
             self.pending_pings
                 .retain(|_, (_, at)| at.elapsed() < Duration::from_secs(20));
 
-            // Exponential reconnect (1-15s with jitter) for offline approved peers.
-            let now = Instant::now();
-            let mut rng = rand::thread_rng();
-            let offline_targets: Vec<(PeerId, SocketAddr, u16)> = self
-                .core
-                .peers
-                .values()
-                .filter(|p| p.status == PeerStatus::Offline)
-                .filter_map(|p| p.endpoint.map(|ep| (p.peer_id, ep, p.tcp_port)))
-                .collect();
-            for (peer_id, addr, tcp_port) in offline_targets {
-                let entry = self.reconnect_backoff.entry(peer_id).or_insert((now, 1));
-                if now >= entry.0 {
-                    let expected = self
-                        .core
-                        .manifest
-                        .as_ref()
-                        .and_then(|m| m.member_public_key(peer_id));
-                    if let Some(cmd) = &self.net_cmd {
-                        let _ = cmd.try_send(NetCommand::ConnectPeer {
-                            addr,
-                            expected_key: expected,
-                            tcp_fallback: Some(SocketAddr::new(addr.ip(), tcp_port)),
-                        });
-                    }
-                    let next_secs = (entry.1 * 2).min(15);
-                    let jitter_ms = rng.gen_range(0..500);
-                    entry.1 = next_secs;
-                    entry.0 =
-                        now + Duration::from_secs(next_secs) + Duration::from_millis(jitter_ms);
-                }
-            }
+            self.connect_known_peers();
         }
 
         if self.publisher.is_some() && self.core.active_local_stream().is_none() {
@@ -1704,21 +2014,59 @@ impl AppController {
                 transport,
                 ..
             } => {
-                self.reconnect_backoff.remove(&peer_id);
-                // If we are joining via invite, send MemberInvite to owner!
+                self.reconnect_backoff
+                    .insert(peer_id, (Instant::now() + Duration::from_secs(15), 2));
+                if !self.attempts.contains_key(&peer_id) {
+                    self.begin_attempt(Some(peer_id), Stage::Incoming);
+                }
+                self.routes.insert(peer_id, transport);
+                if transport == "TLS/TCP"
+                    && self
+                        .pending_invite_sent
+                        .as_ref()
+                        .is_some_and(|t| t.owner_id == peer_id)
+                {
+                    self.record(peer_id, Stage::QuicFailed);
+                }
+                self.record(
+                    peer_id,
+                    match transport {
+                        "QUIC" => Stage::Quic,
+                        "TLS/TCP" => Stage::Tcp,
+                        "Iroh direto" => Stage::Direct,
+                        "Iroh relay" => Stage::Relay,
+                        _ => Stage::Iroh,
+                    },
+                );
+                self.record(peer_id, Stage::Authenticated);
                 if let Some(invite) = &self.pending_invite_sent
                     && invite.owner_public_key == public_key
+                    && invite.owner_id == peer_id
                 {
-                    self.join_status = JoinStatus::Sent;
-                    self.send_control(
-                        peer_id,
-                        ControlMessage::MemberInvite {
+                    if let InviteRoute::Iroh { reference, issued } = invite.route {
+                        self.send_control(
+                            peer_id,
+                            ControlMessage::InviteContext { reference, issued },
+                        );
+                    }
+                    if self.submit(NetCommand::SendControl {
+                        to: peer_id,
+                        message: ControlMessage::MemberInvite {
                             group_id: invite.group_id,
                             applicant_peer_id: self.core.local_peer_id,
                             applicant_public_key: self.core.local_public_key,
                             nickname: self.core.local_nickname.clone(),
                         },
-                    );
+                    }) {
+                        self.join_status = JoinStatus::Queued;
+                        self.record(peer_id, Stage::Queued);
+                    } else {
+                        self.fail_invite(
+                            peer_id,
+                            Stage::QueueFailed,
+                            "A conexão abriu, mas a fila não aceitou o pedido.",
+                        );
+                    }
                     return;
                 }
                 if let Some(manifest) = &self.core.manifest
@@ -1741,22 +2089,28 @@ impl AppController {
                             quic_port,
                             tcp_port: self.tcp_listen_port(),
                             manifest_revision: manifest.body.revision,
-                            supports_datagrams: transport == "QUIC",
+                            supports_datagrams: transport != "TLS/TCP",
                         },
                     );
                 }
             }
             NetEvent::PeerDisconnected { peer_id, reason } => {
                 self.core.pending_applicants.remove(&peer_id);
-                if self
-                    .pending_invite_sent
-                    .as_ref()
-                    .is_some_and(|i| i.owner_id == peer_id)
-                {
-                    self.join_status = JoinStatus::Failed;
-                }
+                self.reconnect_backoff.remove(&peer_id);
+                self.routes.remove(&peer_id);
+                self.fail_invite(
+                    peer_id,
+                    Stage::Disconnected,
+                    "A conexão com o dono foi encerrada.",
+                );
+                self.attempts.remove(&peer_id);
                 self.opus_peers.remove(&peer_id);
                 self.core.set_peer_room(peer_id, None, self.now_ms());
+                let was_connected = self
+                    .core
+                    .peers
+                    .get(&peer_id)
+                    .is_some_and(|p| p.status != PeerStatus::Offline);
                 if let Some(peer) = self.core.peers.get_mut(&peer_id) {
                     peer.status = PeerStatus::Offline;
                     peer.active_room = None;
@@ -1764,6 +2118,9 @@ impl AppController {
                 }
                 self.core.remove_viewer_subscriber(peer_id);
                 self.sync_publisher_subscribers();
+                if was_connected {
+                    self.stop_if_isolated();
+                }
                 if self.viewer_publisher == Some(peer_id) {
                     self.viewer_publisher = None;
                     self.core.view_phase =
@@ -1840,7 +2197,16 @@ impl AppController {
                         .peers
                         .get(&peer_id)
                         .is_none_or(|p| p.status == PeerStatus::Offline);
-                if is_approved_offline {
+                if is_approved_offline
+                    && !self.internet
+                    && self
+                        .reconnect_backoff
+                        .get(&peer_id)
+                        .is_none_or(|(due, _)| Instant::now() >= *due)
+                {
+                    self.begin_attempt(Some(peer_id), Stage::Reconnect);
+                    self.reconnect_backoff
+                        .insert(peer_id, (Instant::now() + Duration::from_secs(15), 2));
                     let expected = self
                         .core
                         .manifest
@@ -1855,13 +2221,97 @@ impl AppController {
                     }
                 }
             }
-            NetEvent::Error(msg) => {
-                if self.pending_invite_sent.is_some() && self.join_status == JoinStatus::Connecting
+            NetEvent::InviteWritten { peer_id } => {
+                if self
+                    .pending_invite_sent
+                    .as_ref()
+                    .is_some_and(|t| t.owner_id == peer_id)
+                    && self.join_status == JoinStatus::Queued
                 {
-                    self.join_status = JoinStatus::Failed;
+                    self.join_status = JoinStatus::Sent;
+                    self.record(peer_id, Stage::Written);
                 }
-                self.push_toast(msg, true);
             }
+            NetEvent::InviteDropped { peer_id } => {
+                self.fail_invite(
+                    peer_id,
+                    Stage::QueueFailed,
+                    "O pedido não pôde ser enviado. Tente novamente.",
+                );
+            }
+            NetEvent::RouteChanged { peer_id, transport } => {
+                if let Some(route) = self.routes.get_mut(&peer_id) {
+                    *route = transport;
+                    self.record(
+                        peer_id,
+                        match transport {
+                            "Iroh direto" => Stage::Direct,
+                            "Iroh relay" => Stage::Relay,
+                            _ => Stage::Iroh,
+                        },
+                    );
+                }
+            }
+            NetEvent::ConnectFailed {
+                expected_key,
+                stage,
+                reason,
+            } => {
+                let (event, text) = if stage.ends_with("_auth") {
+                    (
+                        Stage::AuthFailed,
+                        "Não foi possível confirmar a identidade do dono. Confira o convite.",
+                    )
+                } else if self.internet {
+                    (
+                        Stage::Unreachable,
+                        "O Iroh não conseguiu chegar ao dono. Confira a internet e se o grupo está aberto.",
+                    )
+                } else {
+                    (
+                        Stage::Unreachable,
+                        "Conexão pela VPN sem sucesso. Confiram se estão na mesma rede e se o dono abriu o grupo.",
+                    )
+                };
+                tracing::warn!(stage,%reason,"falha de conexão");
+                if let Some(key) = expected_key {
+                    let peer = PeerId::from_public_key(&key);
+                    if !self.routes.contains_key(&peer) {
+                        if stage.starts_with("tcp_") {
+                            self.record(peer, Stage::QuicFailed);
+                            self.record(
+                                peer,
+                                if stage == "tcp_connect" {
+                                    Stage::TcpFailed
+                                } else {
+                                    Stage::Tcp
+                                },
+                            );
+                        }
+                        self.fail_invite(peer, event, text);
+                        if let Some((due, delay)) = self.reconnect_backoff.get_mut(&peer) {
+                            *due = Instant::now() + Duration::from_secs(*delay);
+                        }
+                    }
+                } else {
+                    self.diagnostics.record(self.attempt, self.internet, event);
+                    self.push_toast(text, true);
+                }
+            }
+            NetEvent::Diagnostic { stage, reason } => {
+                tracing::warn!(stage,%reason,"diagnóstico de rede");
+                let stage = match stage {
+                    "tcp_bind" => Stage::TcpUnavailable,
+                    "udp_bind" => Stage::DiscoveryUnavailable,
+                    "control_queue" => Stage::QueueFailed,
+                    s if s.ends_with("_auth") => Stage::AuthFailed,
+                    "iroh_relay" => Stage::RelayUnavailable,
+                    "quic_connect" => Stage::QuicFailed,
+                    _ => Stage::Unreachable,
+                };
+                self.diagnostics.record(self.attempt, self.internet, stage);
+            }
+            NetEvent::Error(msg) => self.push_toast(msg, true),
         }
     }
 
@@ -1876,8 +2326,7 @@ impl AppController {
         if let ControlMessage::Hello { group_id, .. }
         | ControlMessage::MemberInvite { group_id, .. } = &message
             && let Some(closed) = self
-                .closed_groups
-                .iter()
+                .closures_in_mode()
                 .find(|c| c.proof.body.group_id == *group_id && c.contacts.contains(&from_pubkey))
         {
             self.send_control(
@@ -1892,16 +2341,27 @@ impl AppController {
             .core
             .manifest
             .as_ref()
-            .is_some_and(|m| m.is_member_approved(from));
+            .is_some_and(|m| m.member_public_key(from) == Some(from_pubkey));
 
         match message {
+            ControlMessage::InviteContext { reference, issued } => {
+                if self.internet
+                    && self.core.is_owner()
+                    && let Some(id) = self.attempts.get(&from)
+                {
+                    self.diagnostics.correlate(*id, reference, issued);
+                }
+                return;
+            }
             ControlMessage::InviteReceived { group_id } => {
                 if self
                     .pending_invite_sent
                     .as_ref()
                     .is_some_and(|i| i.owner_public_key == from_pubkey && i.group_id == group_id)
+                    && matches!(self.join_status, JoinStatus::Queued | JoinStatus::Sent)
                 {
                     self.join_status = JoinStatus::Received;
+                    self.record(from, Stage::Received);
                 }
                 return;
             }
@@ -1933,7 +2393,19 @@ impl AppController {
                     .as_ref()
                     .is_some_and(|i| i.owner_public_key == from_pubkey) =>
             {
-                self.join_status = JoinStatus::Failed;
+                if code == "GROUP" {
+                    self.fail_invite(
+                        from,
+                        Stage::WrongGroup,
+                        "O dono está em outro grupo. Peça para abrir o grupo deste convite.",
+                    );
+                } else {
+                    self.fail_invite(
+                        from,
+                        Stage::Rejected,
+                        "O dono não aceitou o pedido de entrada.",
+                    );
+                }
                 self.push_toast(if code == "GROUP" {
                     "O dono está em outro grupo. Peça para abrir o grupo do convite e tente de novo."
                 } else {
@@ -1950,7 +2422,9 @@ impl AppController {
                 if applicant_peer_id != from || applicant_public_key != from_pubkey {
                     return;
                 }
+                self.record(from, Stage::Received);
                 if self.core.group_id() != Some(group_id) || !self.core.is_owner() {
+                    self.record(from, Stage::WrongGroup);
                     self.send_control(
                         from,
                         ControlMessage::Error {
@@ -2005,7 +2479,11 @@ impl AppController {
                         && (existing.body.owner_public_key != invite.owner_public_key
                             || manifest.body.revision < existing.body.revision)
                     {
-                        self.join_status = JoinStatus::Failed;
+                        self.fail_invite(
+                            from,
+                            Stage::Rejected,
+                            "Convite incompatível com o grupo salvo.",
+                        );
                         self.push_toast(
                             "O convite não corresponde à versão salva deste grupo.",
                             true,
@@ -2023,11 +2501,15 @@ impl AppController {
                             {
                                 let _ = self.store.delete_saved(existing);
                             }
-                            self.remember_peer_endpoint(
-                                from,
-                                SocketAddr::new(remote_ip, invite.bootstrap_addr.port()),
-                                invite.tcp_fallback_port,
-                            );
+                            if let InviteRoute::Vpn { addr, tcp_port } = invite.route {
+                                self.remember_peer_endpoint(
+                                    from,
+                                    SocketAddr::new(remote_ip, addr.port()),
+                                    tcp_port,
+                                );
+                            }
+                            self.remember_mode(manifest.body.group_id);
+                            self.record(from, Stage::Approved);
                             self.saved_groups.clear();
                             self.pending_invite_sent = None;
                             self.sync_network_trust();
@@ -2076,6 +2558,20 @@ impl AppController {
             return;
         }
 
+        // An approved friend can be in a different group on the same connection mode.
+        if !matches!(
+            message,
+            ControlMessage::Hello { .. }
+                | ControlMessage::HelloAck { .. }
+                | ControlMessage::Error { .. }
+        ) && !self
+            .core
+            .peers
+            .get(&from)
+            .is_some_and(|p| p.status != PeerStatus::Offline)
+        {
+            return;
+        }
         let now_ms = self.now_ms();
         match message {
             ControlMessage::Hello {
@@ -2091,6 +2587,7 @@ impl AppController {
                 ..
             } => {
                 if protocol_major != PROTOCOL_MAJOR {
+                    self.record(from, Stage::Incompatible);
                     self.send_control(
                         from,
                         ControlMessage::Error {
@@ -2104,6 +2601,11 @@ impl AppController {
                     return;
                 };
                 if group_id != manifest.body.group_id || peer_id != from {
+                    self.record(from, Stage::WrongGroup);
+                    self.submit(NetCommand::DisconnectPeer {
+                        peer_id: from,
+                        reason: "grupo incompatível".into(),
+                    });
                     return;
                 }
                 if protocol_minor >= sincro_protocol::OPUS_MINOR {
@@ -2116,12 +2618,14 @@ impl AppController {
                 let _ = self.core.set_peer_online(
                     from,
                     nickname,
-                    Some(ep),
+                    (!self.internet).then_some(ep),
                     tcp_port,
                     session_id,
                     now_ms,
                 );
                 self.remember_peer_endpoint(from, ep, tcp_port);
+                self.reconnect_backoff.remove(&from);
+                self.record(from, Stage::Online);
                 self.send_control(
                     from,
                     ControlMessage::HelloAck {
@@ -2158,6 +2662,7 @@ impl AppController {
                     return;
                 }
                 if !accepted {
+                    self.record(from, Stage::Rejected);
                     self.push_toast(
                         format!(
                             "Conexão recusada pelo par: {}",
@@ -2182,6 +2687,8 @@ impl AppController {
                 let _ = self
                     .core
                     .set_peer_online(from, nickname, ep, tcp, session_id, now_ms);
+                self.reconnect_backoff.remove(&from);
+                self.record(from, Stage::Online);
                 self.sync_state_with_peer(from, manifest_revision);
             }
             ControlMessage::Ping { nonce, sent_at_ms } => {
@@ -2195,11 +2702,18 @@ impl AppController {
                 );
             }
             ControlMessage::Pong { nonce, .. } => {
-                let rtt = self
+                if self
                     .pending_pings
-                    .remove(&nonce)
-                    .map(|(_, at)| at.elapsed().as_millis() as u32);
-                self.core.record_peer_heartbeat(from, rtt, now_ms);
+                    .get(&nonce)
+                    .is_some_and(|(id, _)| *id == from)
+                    && let Some((_, at)) = self.pending_pings.remove(&nonce)
+                {
+                    self.core.record_peer_heartbeat(
+                        from,
+                        Some(at.elapsed().as_millis() as u32),
+                        now_ms,
+                    );
+                }
             }
             ControlMessage::GroupManifest { manifest } => {
                 match self.core.apply_manifest(manifest.clone()) {
@@ -2476,6 +2990,7 @@ impl AppController {
             | ControlMessage::StreamConfig { .. }
             | ControlMessage::ReceiverReport { .. }
             | ControlMessage::MemberInvite { .. }
+            | ControlMessage::InviteContext { .. }
             | ControlMessage::InviteReceived { .. }
             | ControlMessage::MemberApproved { .. } => {}
         }
@@ -2515,7 +3030,7 @@ impl AppController {
                 })
             })
             .collect();
-        if !gossip.is_empty() {
+        if !self.internet && !gossip.is_empty() {
             self.send_control(peer_id, ControlMessage::PeerSnapshot { peers: gossip });
         }
         // Share active temp rooms + own presence + own active stream.
@@ -2548,6 +3063,9 @@ impl AppController {
     }
 
     fn remember_peer_endpoint(&mut self, peer_id: PeerId, quic_addr: SocketAddr, tcp_port: u16) {
+        if self.internet {
+            return;
+        }
         if let Some(p) = self.core.peers.get_mut(&peer_id) {
             p.endpoint = Some(quic_addr);
             p.tcp_port = tcp_port;
@@ -2629,8 +3147,16 @@ impl AppController {
 mod tests {
     use super::*;
 
+    fn vpn_port(token: &InviteToken) -> u16 {
+        let InviteRoute::Vpn { addr, .. } = token.route else {
+            panic!("esperado convite VPN")
+        };
+        addr.port()
+    }
+
     fn local_app(dir: PathBuf) -> AppController {
         let mut app = AppController::load(DataStore::new(dir).unwrap()).unwrap();
+        app.internet_ip = Some(Ipv4Addr::LOCALHOST);
         app.active_adapter = Some(NetworkAdapterInfo {
             friendly_name: "loopback".into(),
             description: String::new(),
@@ -2732,7 +3258,7 @@ mod tests {
             draw(vec![press(true)]);
             draw(vec![press(false)])
         };
-        click("Apagar “Teste” · Só você");
+        click("Apagar “Teste” · Só você · VPN");
         click("Cancelar");
         click("Teste");
         click("Convidar amigos");
@@ -2745,7 +3271,7 @@ mod tests {
         }
         click("Fechar");
         click("Início: encerra a transmissão e volta aos seus grupos");
-        click("Apagar “Teste” · Só você");
+        click("Apagar “Teste” · Só você · VPN");
         click("Apagar deste PC");
         let store = DataStore::new(dir.clone()).unwrap();
         assert!(store.saved_groups(local).unwrap().is_empty());
@@ -2777,6 +3303,239 @@ mod tests {
     }
 
     #[test]
+    fn failed_peer_or_full_queue_never_confirms_an_invite() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let mut guest = local_app(dir.clone());
+        let key = SigningKey::generate(&mut rand::rngs::OsRng)
+            .verifying_key()
+            .to_bytes();
+        let owner = PeerId::from_public_key(&key);
+        guest.pending_invite_sent = Some(InviteToken {
+            version: PROTOCOL_MAJOR,
+            group_name: "Teste".into(),
+            group_id: uuid::Uuid::new_v4(),
+            owner_id: owner,
+            owner_public_key: key,
+            route: InviteRoute::Vpn {
+                addr: "127.0.0.1:45451".parse().unwrap(),
+                tcp_port: 45452,
+            },
+        });
+        guest.handle_net_event(NetEvent::ConnectFailed {
+            expected_key: Some([9; 32]),
+            stage: "tcp_connect",
+            reason: "par diferente".into(),
+        });
+        assert!(guest.join_status == JoinStatus::Connecting);
+        let (tx, _rx) = mpsc::channel(1);
+        tx.try_send(NetCommand::Shutdown).unwrap();
+        guest.net_cmd = Some(tx);
+        guest.handle_net_event(NetEvent::PeerConnected {
+            peer_id: owner,
+            public_key: key,
+            remote_addr: "127.0.0.1:45451".parse().unwrap(),
+            transport: "QUIC",
+            max_datagram_size: Some(1200),
+        });
+        assert!(guest.join_status == JoinStatus::Failed);
+        assert!(guest.join_error.contains("fila"));
+        guest.handle_net_event(NetEvent::InviteWritten { peer_id: owner });
+        assert!(guest.join_status == JoinStatus::Failed);
+        assert!(
+            !guest
+                .diagnostics
+                .preview()
+                .unwrap()
+                .as_str()
+                .contains("127.0.0.1")
+        );
+        guest.shutdown();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[ignore = "usa o retransmissor público n0 com duas identidades descartáveis"]
+    fn iroh_rendezvous_with_temporary_profiles() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let mut owner = AppController::load(DataStore::new(dir.join("one")).unwrap()).unwrap();
+        let mut guest = AppController::load(DataStore::new(dir.join("two")).unwrap()).unwrap();
+        assert!(
+            owner.internet_ip.is_some(),
+            "Sem interface IPv4 com rota de internet"
+        );
+        owner.internet = true;
+        owner.create_group("Teste", "A");
+        let invite = owner.invite().unwrap().link().unwrap();
+        let b = guest.core.local_peer_id;
+        let a = owner.core.local_peer_id;
+        std::thread::sleep(Duration::from_secs(3));
+        guest.join_with_invite(&invite, "B");
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(24) {
+            owner.poll();
+            guest.poll();
+            if owner.core.pending_applicants.contains_key(&b) {
+                owner.approve_applicant(b);
+            }
+            if owner
+                .core
+                .peers
+                .get(&b)
+                .is_some_and(|p| p.status == PeerStatus::Online)
+                && guest
+                    .core
+                    .peers
+                    .get(&a)
+                    .is_some_and(|p| p.status == PeerStatus::Online)
+            {
+                break;
+            }
+            if guest.join_status == JoinStatus::Failed && start.elapsed() > Duration::from_secs(12)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let ok = owner
+            .core
+            .peers
+            .get(&b)
+            .is_some_and(|p| p.status == PeerStatus::Online)
+            && guest
+                .core
+                .peers
+                .get(&a)
+                .is_some_and(|p| p.status == PeerStatus::Online);
+        eprintln!(
+            "Dono {} · Convidado {} · {:?} · {}",
+            owner.diagnostics.summary(),
+            guest.diagnostics.summary(),
+            guest.routes.get(&a),
+            guest.join_error
+        );
+        owner.shutdown();
+        guest.shutdown();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(ok, "Os dois perfis não confirmaram presença.");
+    }
+
+    #[test]
+    fn iroh_invite_reopen_and_switch_to_vpn_preserves_group_and_identity() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let mut owner = local_app(dir.join("owner"));
+        let mut guest = local_app(dir.join("guest"));
+        owner.active_adapter = None;
+        guest.active_adapter = None;
+        owner.internet = true;
+        owner.create_group("Internet", "Ana");
+        let invite = owner.invite().unwrap();
+        let a = owner.core.local_peer_id;
+        let b = guest.core.local_peer_id;
+        assert!(matches!(invite.route, InviteRoute::Iroh { .. }));
+        guest.join_with_invite(&invite.link().unwrap(), "Bia");
+        exchange_until(&mut owner, &mut guest, |o, _| {
+            o.pending_applicants.contains_key(&b)
+        });
+        let reference = |app: &AppController| {
+            let snapshot = app.diagnostics.preview().unwrap();
+            let data: serde_json::Value = serde_json::from_str(snapshot.as_str()).unwrap();
+            data["tentativas_recentes"][0]["referencia_temporaria"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        assert_eq!(reference(&owner), reference(&guest));
+        owner.approve_applicant(b);
+        let online = |o: &CoreState, g: &CoreState| {
+            o.peers
+                .get(&b)
+                .is_some_and(|p| p.status == PeerStatus::Online)
+                && g.peers
+                    .get(&a)
+                    .is_some_and(|p| p.status == PeerStatus::Online)
+        };
+        exchange_until(&mut owner, &mut guest, online);
+        assert!(owner.core.peers[&b].endpoint.is_none());
+        assert!(guest.store.load_peers().unwrap().peers.is_empty());
+        assert!(guest.routes[&a].starts_with("Iroh"));
+        owner.shutdown();
+        guest.shutdown();
+        let mut owner = local_app(dir.join("owner"));
+        let mut guest = local_app(dir.join("guest"));
+        assert!(owner.internet && guest.internet);
+        owner.restart_network();
+        guest.restart_network();
+        exchange_until(&mut owner, &mut guest, online);
+        let room = owner.core.manifest.as_ref().unwrap().body.fixed_rooms[0].room_id;
+        owner.join_room(room);
+        guest.join_room(room);
+        exchange_until(&mut owner, &mut guest, |o, g| {
+            o.present(b, room) && g.present(a, room)
+        });
+        guest.home();
+        owner.switch_network(false);
+        let vpn = owner.invite().unwrap();
+        assert_eq!(vpn.group_id, invite.group_id);
+        assert_eq!(vpn.owner_public_key, invite.owner_public_key);
+        guest.join_with_invite(&vpn.encode_string().unwrap(), "Bia");
+        exchange_until(&mut owner, &mut guest, online);
+        assert!(!guest.internet && !owner.internet);
+        assert!(!guest.settings.internet_groups.contains(&invite.group_id));
+        assert!(owner.core.pending_applicants.is_empty());
+        owner.shutdown();
+        guest.shutdown();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn iroh_members_reconnect_without_owner_and_receive_closure_later() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let mut owner = local_app(dir.join("owner"));
+        let mut first = local_app(dir.join("first"));
+        let mut second = local_app(dir.join("second"));
+        owner.internet = true;
+        owner.create_group("Internet", "Ana");
+        let invite = owner.invite().unwrap();
+        let a = first.core.local_peer_id;
+        let b = second.core.local_peer_id;
+        for app in [&mut first, &mut second] {
+            let id = app.core.local_peer_id;
+            app.join_with_invite(&invite.encode_string().unwrap(), "Membro");
+            exchange_until(&mut owner, app, |o, _| {
+                o.pending_applicants.contains_key(&id)
+            });
+            owner.approve_applicant(id);
+            exchange_until(&mut owner, app, |o, g| {
+                g.manifest.is_some() && o.peers[&id].status == PeerStatus::Online
+            });
+        }
+        exchange_until(&mut owner, &mut first, |_, g| g.peers.contains_key(&b));
+        owner.home();
+        first.home();
+        second.home();
+        first.open_saved(0);
+        second.open_saved(0);
+        exchange_until(&mut first, &mut second, |f, s| {
+            f.peers[&b].status == PeerStatus::Online && s.peers[&a].status == PeerStatus::Online
+        });
+        first.home();
+        second.home();
+        owner.delete_saved(invite.group_id, true);
+        first.open_saved(0);
+        exchange_until(&mut owner, &mut first, |_, f| f.manifest.is_none());
+        assert!(
+            first
+                .closed_groups
+                .iter()
+                .any(|c| c.proof.body.group_id == invite.group_id)
+        );
+        owner.shutdown();
+        first.shutdown();
+        second.shutdown();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn wrong_group_never_confirms_receipt_and_retry_reaches_owner() {
         let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
         let mut owner = local_app(root.join("owner"));
@@ -2784,7 +3543,7 @@ mod tests {
         owner.create_group("Primeiro", "Ana");
         let token = owner.invite().unwrap();
         owner.home();
-        owner.settings.quic_port = token.bootstrap_addr.port();
+        owner.settings.quic_port = vpn_port(&token);
         owner.create_group("Segundo", "Ana");
         guest.join_with_invite(&token.link().unwrap(), "Bia");
         for expected in [JoinStatus::Failed, JoinStatus::Received] {
@@ -2842,13 +3601,13 @@ mod tests {
         assert_eq!(guest.saved_groups.len(), 1);
         guest.shutdown();
         owner.home();
-        owner.settings.quic_port = invite.bootstrap_addr.port();
+        owner.settings.quic_port = vpn_port(&invite);
         owner.delete_saved(id, true);
         assert!(owner.saved_groups.is_empty());
         owner.shutdown();
 
         let mut owner = local_app(root.join("owner"));
-        owner.settings.quic_port = invite.bootstrap_addr.port();
+        owner.settings.quic_port = vpn_port(&invite);
         owner.restart_network();
         let mut guest = local_app(root.join("guest"));
         guest.open_saved(0);

@@ -348,38 +348,73 @@ impl SignedGroupManifest {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InviteRoute {
+    Vpn { addr: SocketAddr, tcp_port: u16 },
+    Iroh { reference: Uuid, issued: u64 },
+}
+
 /// Shareable invite token — never contains Radmin credentials or private keys.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InviteToken {
     pub version: u16,
     pub group_id: GroupId,
     pub group_name: String,
     pub owner_id: PeerId,
     pub owner_public_key: [u8; 32],
-    pub bootstrap_addr: SocketAddr,
-    pub tcp_fallback_port: u16,
+    pub route: InviteRoute,
 }
 
 impl InviteToken {
     pub const LINK_PREFIX: &'static str = "sincro://entrar/";
 
+    pub const INTERNET_LINK: &'static str = "sincro://internet/";
+
     pub fn link(&self) -> Result<String, ProtocolError> {
         Ok(self
             .encode_string()?
-            .replacen("SINCRO1:", Self::LINK_PREFIX, 1))
+            .replacen("SINCRO1:", Self::LINK_PREFIX, 1)
+            .replacen("SINCRO2:", Self::INTERNET_LINK, 1))
     }
 
     pub fn encode_string(&self) -> Result<String, ProtocolError> {
-        let raw = postcard::to_stdvec(self).map_err(|e| ProtocolError::Codec(e.to_string()))?;
-        Ok(format!("SINCRO1:{}", URL_SAFE_NO_PAD.encode(raw)))
+        // The tuple preserves the exact postcard layout of VPN invites from 0.3.4.
+        let header = (
+            self.version,
+            self.group_id,
+            &self.group_name,
+            self.owner_id,
+            self.owner_public_key,
+        );
+        let (prefix, data) = match self.route {
+            InviteRoute::Vpn { addr, tcp_port } => {
+                ("SINCRO1:", postcard::to_stdvec(&(header, addr, tcp_port)))
+            }
+            InviteRoute::Iroh { reference, issued } => (
+                "SINCRO2:",
+                postcard::to_stdvec(&(header, reference, issued)),
+            ),
+        };
+        let raw = data.map_err(|e| ProtocolError::Codec(e.to_string()))?;
+        Ok(format!("{prefix}{}", URL_SAFE_NO_PAD.encode(raw)))
     }
 
     pub fn decode_string(input: &str) -> Result<Self, ProtocolError> {
         let trimmed = input.trim();
-        let b64 = trimmed
-            .strip_prefix("SINCRO1:")
-            .or_else(|| trimmed.strip_prefix(Self::LINK_PREFIX))
-            .ok_or(ProtocolError::InvalidMagic)?;
+        let (internet, b64) = if let Some(s) = trimmed
+            .strip_prefix("SINCRO2:")
+            .or_else(|| trimmed.strip_prefix(Self::INTERNET_LINK))
+        {
+            (true, s)
+        } else {
+            (
+                false,
+                trimmed
+                    .strip_prefix("SINCRO1:")
+                    .or_else(|| trimmed.strip_prefix(Self::LINK_PREFIX))
+                    .ok_or(ProtocolError::InvalidMagic)?,
+            )
+        };
         if b64.len() > 2048 {
             return Err(ProtocolError::PayloadTooLarge {
                 size: b64.len(),
@@ -389,16 +424,36 @@ impl InviteToken {
         let raw = URL_SAFE_NO_PAD
             .decode(b64)
             .map_err(|e| ProtocolError::Codec(e.to_string()))?;
-        let (token, rest): (Self, _) =
+        let ((version, group_id, group_name, owner_id, owner_public_key), tail) =
             postcard::take_from_bytes(&raw).map_err(|e| ProtocolError::Codec(e.to_string()))?;
-        if !rest.is_empty()
-            || !token.bootstrap_addr.is_ipv4()
-            || token.bootstrap_addr.ip().is_unspecified()
-            || token.bootstrap_addr.ip().is_multicast()
-            || token.bootstrap_addr.port() == 0
-        {
-            return Err(ProtocolError::InvalidMagic);
-        }
+        let route = if internet {
+            let ((reference, issued), rest): ((Uuid, u64), _) =
+                postcard::take_from_bytes(tail).map_err(|e| ProtocolError::Codec(e.to_string()))?;
+            if !rest.is_empty() || reference.get_version_num() != 4 {
+                return Err(ProtocolError::InvalidMagic);
+            }
+            InviteRoute::Iroh { reference, issued }
+        } else {
+            let ((addr, tcp_port), rest): ((SocketAddr, u16), _) =
+                postcard::take_from_bytes(tail).map_err(|e| ProtocolError::Codec(e.to_string()))?;
+            if !rest.is_empty()
+                || !addr.is_ipv4()
+                || addr.ip().is_unspecified()
+                || addr.ip().is_multicast()
+                || addr.port() == 0
+            {
+                return Err(ProtocolError::InvalidMagic);
+            }
+            InviteRoute::Vpn { addr, tcp_port }
+        };
+        let token = Self {
+            version,
+            group_id,
+            group_name,
+            owner_id,
+            owner_public_key,
+            route,
+        };
         if token.version != PROTOCOL_MAJOR {
             return Err(ProtocolError::IncompatibleVersion {
                 got_major: token.version,
@@ -470,8 +525,10 @@ mod tests {
             group_name: "Noite de Jogos".into(),
             owner_id: PeerId::from_public_key(&pub_bytes),
             owner_public_key: pub_bytes,
-            bootstrap_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(26, 10, 20, 30)), 45451),
-            tcp_fallback_port: DEFAULT_TCP_FALLBACK_PORT,
+            route: InviteRoute::Vpn {
+                addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(26, 10, 20, 30)), 45451),
+                tcp_port: DEFAULT_TCP_FALLBACK_PORT,
+            },
         };
         let encoded = token.encode_string().unwrap();
         let decoded = InviteToken::decode_string(&encoded).unwrap();
@@ -482,6 +539,28 @@ mod tests {
         assert!(InviteToken::decode_string(&format!("{link}?extra=1")).is_err());
         assert!(InviteToken::decode_string(&format!("{link}AAAA")).is_err());
 
+        let old = postcard::to_stdvec(&(
+            token.version,
+            token.group_id,
+            &token.group_name,
+            token.owner_id,
+            token.owner_public_key,
+            "26.10.20.30:45451".parse::<SocketAddr>().unwrap(),
+            DEFAULT_TCP_FALLBACK_PORT,
+        ))
+        .unwrap();
+        assert_eq!(encoded, format!("SINCRO1:{}", URL_SAFE_NO_PAD.encode(old)));
+        let direct = InviteToken {
+            route: InviteRoute::Iroh {
+                reference: Uuid::new_v4(),
+                issued: 123,
+            },
+            ..token
+        };
+        let link = direct.link().unwrap();
+        assert!(link.starts_with(InviteToken::INTERNET_LINK));
+        assert_eq!(InviteToken::decode_string(&link).unwrap(), direct);
+        assert!(InviteToken::decode_string(&link.replace("internet", "entrar")).is_err());
         assert!(InviteToken::decode_string("INVALID:abc").is_err());
         assert!(InviteToken::decode_string(&format!("SINCRO1:{}", "A".repeat(3000))).is_err());
     }

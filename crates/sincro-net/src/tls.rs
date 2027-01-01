@@ -130,6 +130,24 @@ impl TrustStore {
     pub fn allows_applicant_handshake(&self) -> bool {
         self.allow_invite_applicants.read().is_ok_and(|g| *g)
     }
+
+    pub(crate) fn allows_incoming(&self, key: &[u8; 32]) -> bool {
+        self.is_approved(key)
+            || self.allows_applicant_handshake()
+            || self
+                .closure_contacts
+                .read()
+                .is_ok_and(|keys| keys.contains(key))
+    }
+
+    pub(crate) fn approved_peer_key(&self, id: PeerId) -> Option<[u8; 32]> {
+        self.approved_keys
+            .read()
+            .ok()?
+            .iter()
+            .find(|key| PeerId::from_public_key(key) == id)
+            .copied()
+    }
 }
 
 #[allow(deprecated)]
@@ -169,14 +187,7 @@ impl ClientCertVerifier for MutualClientVerifier {
     ) -> Result<ClientCertVerified, rustls::Error> {
         let pub_key = extract_ed25519_pubkey(end_entity)?;
         // Former contacts may request a signed closure, never receive live broadcasts.
-        if self.trust.is_approved(&pub_key)
-            || self.trust.allows_applicant_handshake()
-            || self
-                .trust
-                .closure_contacts
-                .read()
-                .is_ok_and(|keys| keys.contains(&pub_key))
-        {
+        if self.trust.allows_incoming(&pub_key) {
             Ok(ClientCertVerified::assertion())
         } else {
             Err(rustls::Error::InvalidCertificate(

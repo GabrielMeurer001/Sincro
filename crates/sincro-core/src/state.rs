@@ -1019,10 +1019,8 @@ impl CoreState {
 
     /// Invoked on VPN loss, authorization loss, or room exit.
     /// Capture MUST stop and never auto-resume on reconnect.
-    pub fn on_vpn_disconnected(&mut self) {
-        self.force_stop_share_and_view(
-            "Conexão VPN interrompida; compartilhe novamente ao reconectar",
-        );
+    pub fn on_network_disconnected(&mut self) {
+        self.force_stop_share_and_view("Conexão interrompida; compartilhe novamente ao reconectar");
         for peer in self.peers.values_mut() {
             peer.status = PeerStatus::Offline;
             peer.active_room = None;
@@ -1181,7 +1179,7 @@ mod tests {
         assert!(owner.active_local_stream().is_some());
         assert_eq!(stream.room_id, room_id);
 
-        owner.on_vpn_disconnected();
+        owner.on_network_disconnected();
         assert_eq!(owner.share_phase, SharePhase::Idle);
         assert!(owner.local_subscribers.is_empty());
     }
