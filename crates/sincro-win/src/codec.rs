@@ -2,6 +2,31 @@ use bytes::Bytes;
 use sincro_protocol::VideoPreset;
 use sincro_protocol::media::inspect_h264_annex_b;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RelayProfile {
+    Desktop,
+    Reduced,
+    Minimum,
+}
+
+impl RelayProfile {
+    pub fn fps(self) -> u32 {
+        match self {
+            Self::Desktop => 15,
+            Self::Reduced => 10,
+            Self::Minimum => 8,
+        }
+    }
+
+    pub fn limit(self, selected: VideoPreset) -> VideoPreset {
+        match self {
+            Self::Minimum => VideoPreset::Economico,
+            Self::Reduced if selected != VideoPreset::Economico => VideoPreset::Leve,
+            _ => selected,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct MftDescriptor {
     pub name: String,
@@ -211,7 +236,7 @@ mod imp {
         name: String,
         is_hardware: bool,
         preset: VideoPreset,
-        relay: bool,
+        relay: Option<RelayProfile>,
         target_size: Option<(u32, u32)>,
         provides_samples: bool,
         output_size: u32,
@@ -276,7 +301,7 @@ mod imp {
                             name,
                             is_hardware: is_hw,
                             preset,
-                            relay: false,
+                            relay: None,
                             target_size: None,
                             provides_samples: true,
                             output_size: 256 * 1024,
@@ -353,18 +378,15 @@ mod imp {
             self.is_hardware
         }
 
-        pub fn for_relay() -> Result<Self, String> {
-            let mut encoder = Self::new(VideoPreset::Economico, true)?;
-            encoder.relay = true;
+        pub fn for_relay(selected: VideoPreset, profile: RelayProfile) -> Result<Self, String> {
+            let mut encoder = Self::new(profile.limit(selected), true)?;
+            encoder.relay = Some(profile);
             Ok(encoder)
         }
 
         fn fps(&self) -> u32 {
-            if self.relay {
-                10
-            } else {
-                self.preset.target_fps()
-            }
+            self.relay
+                .map_or(self.preset.target_fps(), RelayProfile::fps)
         }
 
         pub fn request_keyframe(&mut self) {
@@ -385,13 +407,14 @@ mod imp {
 
         fn configure(&mut self, width: u32, height: u32) -> Result<(), String> {
             let fps = self.fps();
-            let (bitrate, max_bitrate) = if self.relay {
-                (320_000, 480_000)
-            } else {
-                (
+            let (bitrate, max_bitrate) = match self.relay {
+                Some(RelayProfile::Desktop) => (600_000, 850_000),
+                Some(RelayProfile::Reduced) => (320_000, 480_000),
+                Some(RelayProfile::Minimum) => (180_000, 250_000),
+                None => (
                     self.preset.target_bitrate_bps(),
                     self.preset.max_bitrate_bps(),
-                )
+                ),
             };
 
             // Rate control before output media type helps NVIDIA/AMD drivers honor VBR cleanly.
@@ -1240,8 +1263,8 @@ impl H264Encoder {
     pub fn is_hardware(&self) -> bool {
         false
     }
-    pub fn for_relay() -> Result<Self, String> {
-        Self::new(VideoPreset::Economico, true)
+    pub fn for_relay(selected: VideoPreset, profile: RelayProfile) -> Result<Self, String> {
+        Self::new(profile.limit(selected), true)
     }
     pub fn request_keyframe(&mut self) {}
     pub fn cached_sps_pps(&self) -> &[u8] {

@@ -13,6 +13,7 @@ use sincro_protocol::{
     GroupId, InviteRoute, InviteToken, MIN_KEYFRAME_INTERVAL_MS, PROTOCOL_MAJOR, PROTOCOL_MINOR,
     PeerId, RoomId, SignedGroupManifest, StreamId, StreamInfo, VideoPreset,
 };
+use sincro_win::codec::RelayProfile;
 use sincro_win::{
     CaptureSession, CaptureSource, H264Decoder, H264Encoder, MftDescriptor, NetworkAdapterInfo,
     RadminInstallInfo, VpnProvider, VpnState, dpapi_protect, dpapi_unprotect, list_h264_decoders,
@@ -21,7 +22,7 @@ use sincro_win::{
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -46,6 +47,7 @@ pub struct MediaMetrics {
     pub decoder_name: String,
     pub decoder_hardware: bool,
     pub tx_fps: f32,
+    pub tx_format: Option<(u32, u32)>,
     pub tx_kbps: u32,
     pub rx_fps: f32,
     pub rx_width: u32,
@@ -63,10 +65,37 @@ pub struct ToastMessage {
     pub created_at: Instant,
 }
 
+#[derive(Default)]
+struct RelayQuality {
+    current: Option<RelayProfile>,
+    recovered_since: Option<Instant>,
+}
+
+impl RelayQuality {
+    fn update(&mut self, rtt_ms: u32, now: Instant) -> Option<RelayProfile> {
+        let requested = match rtt_ms {
+            0 => None,
+            1..=850 => Some(RelayProfile::Desktop),
+            851..=1700 => Some(RelayProfile::Reduced),
+            _ => Some(RelayProfile::Minimum),
+        };
+        // Reduce traffic immediately, but wait for three stable heartbeats before raising it.
+        if requested.is_some() && requested < self.current {
+            let since = self.recovered_since.get_or_insert(now);
+            if now.duration_since(*since) < Duration::from_millis(3 * HEARTBEAT_INTERVAL_MS) {
+                return self.current;
+            }
+        }
+        self.recovered_since = None;
+        self.current = requested;
+        requested
+    }
+}
+
 struct PublisherHandle {
     stop_flag: Arc<AtomicBool>,
     force_idr: Arc<AtomicBool>,
-    relay: Arc<AtomicBool>,
+    relay_rtt_ms: Arc<AtomicU32>,
     local_preview: Arc<AtomicBool>,
     subscribers: Arc<Mutex<Vec<(PeerId, bool)>>>,
     join: Option<JoinHandle<()>>,
@@ -1554,8 +1583,13 @@ impl AppController {
 
         let stop_c = stop_flag.clone();
         let idr_c = force_idr.clone();
-        let relay = Arc::new(AtomicBool::new(false));
-        let relay_c = relay.clone();
+        let relay_rtt_ms = Arc::new(AtomicU32::new(0));
+        let relay_c = relay_rtt_ms.clone();
+        if let Ok(mut m) = self.metrics.lock() {
+            m.tx_format = None;
+            m.tx_fps = 0.0;
+            m.tx_kbps = 0;
+        }
         let preview_c = local_preview.clone();
         let subs_c = subscribers.clone();
         let net_cmd = self.net_cmd.clone();
@@ -1588,7 +1622,7 @@ impl AppController {
 
                 let started = Instant::now();
                 let mut seq = 1u64;
-                let mut on_relay = false;
+                let mut quality = RelayQuality::default();
                 let mut latest = None;
                 let mut last_input = Instant::now() - Duration::from_secs(1);
                 let mut fps_win = Instant::now();
@@ -1612,18 +1646,21 @@ impl AppController {
                         std::thread::sleep(Duration::from_millis(40));
                         continue;
                     }
-                    let use_relay = relay_c.load(Ordering::Acquire);
-                    if use_relay != on_relay {
+                    let previous = quality.current;
+                    let profile = quality.update(relay_c.load(Ordering::Acquire), Instant::now());
+                    if profile != previous {
                         drop(encoder);
-                        let next = if use_relay {
-                            H264Encoder::for_relay()
+                        let next = if let Some(rate) = profile {
+                            H264Encoder::for_relay(preset, rate)
                         } else {
                             H264Encoder::new(preset, true)
                         };
                         match next {
                             Ok(enc) => {
                                 encoder = enc;
-                                on_relay = use_relay;
+                                fps_win = Instant::now();
+                                frames_in_win = 0;
+                                bytes_in_win = 0;
                                 if let Ok(mut m) = metrics.lock() {
                                     m.encoder_name = encoder.name().to_string();
                                     m.encoder_hardware = encoder.is_hardware();
@@ -1635,11 +1672,12 @@ impl AppController {
                             }
                         }
                     }
-                    if on_relay && last_input.elapsed() < Duration::from_millis(100) {
-                        std::thread::sleep(
-                            Duration::from_millis(100).saturating_sub(last_input.elapsed()),
-                        );
-                        continue;
+                    if let Some(rate) = profile {
+                        let interval = Duration::from_secs_f64(1.0 / f64::from(rate.fps()));
+                        if let Some(wait) = interval.checked_sub(last_input.elapsed()) {
+                            std::thread::sleep(wait);
+                            continue;
+                        }
                     }
                     if let Some(frame) = slot.wait_frame(Duration::from_millis(40)) {
                         latest = Some(frame);
@@ -1663,6 +1701,12 @@ impl AppController {
                     match encoder.encode_bgra(&frame.bgra, frame.width, frame.height) {
                         Ok(aus) => {
                             for au in aus {
+                                if let Ok(mut m) = metrics.lock() {
+                                    m.tx_format = Some((
+                                        au.height,
+                                        profile.map_or(preset.target_fps(), RelayProfile::fps),
+                                    ));
+                                }
                                 let shared = Arc::new(au.data);
                                 bytes_in_win += shared.len();
                                 frames_in_win += 1;
@@ -1761,7 +1805,7 @@ impl AppController {
             audio_stop,
             stop_flag,
             force_idr,
-            relay,
+            relay_rtt_ms,
             local_preview,
             subscribers,
             join,
@@ -1968,12 +2012,28 @@ impl AppController {
         if let Some(pub_h) = &self.publisher
             && let Ok(mut g) = pub_h.subscribers.lock()
         {
-            let relay = self
+            // A pending ping also captures a growing delay before its reply arrives.
+            let relay_rtt = self
                 .core
                 .local_subscribers
                 .iter()
-                .any(|id| matches!(self.routes.get(id).copied(), Some("Iroh relay" | "Iroh")));
-            pub_h.relay.store(relay, Ordering::Release);
+                .filter(|id| matches!(self.routes.get(*id).copied(), Some("Iroh relay" | "Iroh")))
+                .map(|id| {
+                    let last = self
+                        .core
+                        .peers
+                        .get(id)
+                        .and_then(|peer| peer.rtt_ms)
+                        .unwrap_or(1);
+                    self.pending_pings
+                        .values()
+                        .filter(|(peer, _)| peer == id)
+                        .map(|(_, at)| at.elapsed().as_millis() as u32)
+                        .fold(last.max(1), u32::max)
+                })
+                .max()
+                .unwrap_or(0);
+            pub_h.relay_rtt_ms.store(relay_rtt, Ordering::Release);
             *g = self
                 .core
                 .local_subscribers
@@ -3597,10 +3657,18 @@ mod tests {
             transport: "Iroh relay",
         });
         let slot = sincro_win::LatestFrameSlot::new();
+        // Thin strokes like those in a desktop font. Downscaling to 480p erases these.
+        let mut bgra = vec![160; 1920 * 1080 * 4];
+        for y in 200..216 {
+            for x in 300..460 {
+                let index = (y * 1920 + x) * 4;
+                bgra[index..index + 3].fill(if x % 4 < 2 { 240 } else { 16 });
+            }
+        }
         slot.put(sincro_win::CapturedFrame {
             width: 1920,
             height: 1080,
-            bgra: vec![160; 1920 * 1080 * 4],
+            bgra,
             captured_at: Instant::now(),
         });
         let source = CaptureSource {
@@ -3611,14 +3679,20 @@ mod tests {
             height: 1080,
             is_primary: false,
         };
-        host.start_publisher(source, VideoPreset::Fluido, None, move |_| Ok((slot, ())));
+        host.start_publisher(source, VideoPreset::Padrao, None, move |_| Ok((slot, ())));
         let stream_id = host.core.active_local_stream().unwrap().stream_id;
         exchange_until(&mut viewer, &mut host, |v, _| {
             v.peers[&b].publishing.is_some()
         });
         std::thread::sleep(Duration::from_millis(300));
         viewer.watch_stream(stream_id);
-        for (route, expected) in [("Iroh relay", 480), ("Iroh direto", 1080)] {
+        for (route, rtt, expected) in [
+            ("Iroh relay", 479, 1080),
+            ("Iroh relay", 1200, 720),
+            ("Iroh relay", 2200, 480),
+            ("Iroh direto", 20, 1080),
+        ] {
+            host.core.peers.get_mut(&a).unwrap().rtt_ms = Some(rtt);
             host.handle_net_event(NetEvent::RouteChanged {
                 peer_id: a,
                 transport: route,
@@ -3630,6 +3704,21 @@ mod tests {
                 if let Some(image) = viewer.video_slot.take()
                     && image.size[1] == expected
                 {
+                    let sample = |x: usize| {
+                        image.pixels[(208 * image.size[1] / 1080) * image.size[0]
+                            + x * image.size[0] / 1920]
+                            .r() as i32
+                    };
+                    let contrast = (300..460)
+                        .step_by(4)
+                        .map(|x| sample(x) - sample(x + 2))
+                        .sum::<i32>()
+                        / 40;
+                    println!("{route} {:?} contraste {contrast}", image.size);
+                    assert_eq!(image.size[1], expected);
+                    if expected == 1080 {
+                        assert!(contrast > 120);
+                    }
                     assert!(image.pixels[0].r() > 110);
                     println!(
                         "{route} simulado, imagem {:?}, {:?}",
@@ -3657,6 +3746,27 @@ mod tests {
         host.shutdown();
         viewer.shutdown();
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn relay_waits_for_stable_latency_before_upgrading() {
+        let mut rate = RelayQuality::default();
+        let now = Instant::now();
+        assert_eq!(rate.update(479, now), Some(RelayProfile::Desktop));
+        assert_eq!(rate.update(1200, now), Some(RelayProfile::Reduced));
+        assert_eq!(
+            rate.update(479, now + Duration::from_secs(2)),
+            Some(RelayProfile::Reduced)
+        );
+        assert_eq!(
+            rate.update(479, now + Duration::from_secs(12)),
+            Some(RelayProfile::Desktop)
+        );
+        assert_eq!(
+            rate.update(2200, now + Duration::from_secs(13)),
+            Some(RelayProfile::Minimum)
+        );
+        assert_eq!(rate.update(0, now + Duration::from_secs(14)), None);
     }
 
     #[test]

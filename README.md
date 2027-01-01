@@ -12,7 +12,7 @@
 
 ![Sala Jogos com a lista de amigos, a sala ativa em verde e o botão Compartilhar tela no canto inferior direito](media/sala.png)
 
-## Conexão na 0.4.1
+## Conexão na 0.4.2
 
 Ao criar um grupo, escolha como os amigos vão se conectar. Para alterar a escolha em um grupo salvo, abra **Configurações → Rede**, escolha o modo e clique em **Salvar**. Isso encerra a transmissão atual. O dono pode enviar um novo convite para todos adotarem o mesmo modo. O grupo, os membros e as salas são preservados.
 
@@ -23,7 +23,15 @@ Ao criar um grupo, escolha como os amigos vão se conectar. Para alterar a escol
 
 No modo Internet, o Sincro usa um [retransmissor público da n0](https://docs.rs/iroh/latest/iroh/) para encontrar o outro PC e tenta uma rota direta. A sessão pode continuar pelo retransmissor com criptografia de ponta a ponta. Esse serviço pode observar dados de conexão, como IP, identificador de rede e volume de tráfego. O encontro inicial depende da disponibilidade desse retransmissor. Capacidade e latência variam por rota. O modo VPN não usa esse serviço.
 
-Atualize os dois computadores para a **0.4.1** para usar o canal confiável de vídeo do Iroh. Enquanto algum espectador depender do retransmissor, a transmissão compartilhada usa até 480p e 10 quadros por segundo, com alvo de 320 kbit/s. A qualidade escolhida volta quando todos os espectadores usam conexão direta. A capacidade disponível no retransmissor pode variar.
+Atualize os dois computadores para a **0.4.2**. Quem transmite precisa dessa versão para usar a qualidade adaptativa. Na rota direta e no Radmin, vale o perfil escolhido. Pelo retransmissor, o Sincro prioriza a nitidez de texto, respeita a resolução escolhida e reduz a taxa de quadros. O indicador de quem assiste mostra a rota e a resolução recebida.
+
+| Tempo de ida e volta pelo retransmissor | Limites de vídeo | Taxa de bits alvo |
+| --- | --- | --- |
+| Até 850 ms | 1080p a 15 FPS | 600 kbit/s |
+| De 851 a 1700 ms | 720p a 10 FPS | 320 kbit/s |
+| Acima de 1700 ms | 480p a 8 FPS | 180 kbit/s |
+
+Esses limites são escolhas do Sincro. A capacidade do retransmissor varia e cenas de muito movimento podem perder detalhes. O vídeo é codificado uma vez para o grupo e acompanha o espectador com maior atraso pelo retransmissor. Depois que a latência melhora, o aplicativo espera cerca de nove segundos antes de aumentar a qualidade. Quando todos os espectadores passam para a rota direta, o perfil escolhido volta sem essa espera.
 
 ### Quando alguém aparece offline ou o vídeo não abre
 
@@ -67,7 +75,7 @@ Os controles da janela agora ficam na mesma linha que a sala e o estado da VPN. 
 
 ## Navegação
 
-Ao compartilhar, **Transmitindo** aparece mesmo com a prévia desligada. Quando há espaço, a resolução e os FPS indicam a qualidade configurada. Ao assistir, o cabeçalho identifica quem transmite. A tela cheia oculta o cabeçalho e **Esc** o traz de volta.
+Ao compartilhar, **Transmitindo** aparece mesmo com a prévia desligada. Quando há espaço, o cabeçalho indica a resolução do vídeo codificado e a meta de FPS atual. A faixa abaixo mostra os FPS medidos. Ao assistir, o cabeçalho identifica quem transmite. A tela cheia oculta o cabeçalho e **Esc** o traz de volta.
 
 Os bichinhos agora identificam grupos e amigos. Na barra à esquerda, a casa leva aos grupos salvos, o ícone de pessoas abre os convites e o último botão abre as configurações. A sala selecionada aparece em verde-menta. Para transmitir, procure o botão pêssego **Compartilhar tela**.
 

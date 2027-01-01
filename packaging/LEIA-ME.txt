@@ -18,9 +18,10 @@ Windows 11 x64
    Para abrir links sincro:// diretamente, use Configurações > Perfil >
    Ativar links no Windows. A entrada só ocorre depois da confirmação.
 4. Entrem na mesma sala. Uma pessoa escolhe Compartilhar tela e confirma a fonte.
-   Os outros clicam para assistir. Atualizem ambos para a 0.4.1 para usar
-   o canal confiável de vídeo no Iroh. Se algum espectador estiver usando o
-   retransmissor, a qualidade diminui para até 480p a 10 quadros por segundo.
+   Os outros clicam para assistir. Atualizem os dois PCs para a 0.4.2.
+   Pelo retransmissor, o vídeo pode chegar a 1080p a 15 FPS. Se a latência
+   subir, a qualidade diminui para proteger a conexão. O perfil escolhido
+   volta quando todos os espectadores estiverem na rota direta.
    Se faltar imagem por 15 segundos, tente assistir novamente e consulte
    Configurações > Diagnóstico > Ver relatório.
 5. Para mudar de grupo, clique no ícone da casa e escolha um dos grupos salvos.

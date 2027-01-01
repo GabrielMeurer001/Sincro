@@ -878,7 +878,9 @@ impl SincroApp {
                             ui.add(Label::new(title).truncate());
                             let detail = format!(
                                 "{} · {viewers} · {:.0}/{} fps",
-                                stream.source_label, metrics.tx_fps, stream.fps
+                                stream.source_label,
+                                metrics.tx_fps,
+                                metrics.tx_format.map_or(stream.fps, |(_, fps)| fps)
                             );
                             let hardware = if metrics.encoder_hardware { "HW" } else { "SW" };
                             ui.add(Label::new(muted(detail, 14.)).truncate())
@@ -991,7 +993,14 @@ impl SincroApp {
                     let label = if compact {
                         "Transmitindo".into()
                     } else {
-                        format!("Transmitindo · {}p {} FPS", stream.height, stream.fps)
+                        let (height, fps) = self
+                            .ctrl
+                            .metrics
+                            .lock()
+                            .ok()
+                            .and_then(|m| m.tx_format)
+                            .unwrap_or((stream.height, stream.fps));
+                        format!("Transmitindo · {height}p {fps} FPS")
                     };
                     Some((label, style::PEACH))
                 } else if core.currently_viewing_stream().is_some() {
@@ -1154,7 +1163,20 @@ impl SincroApp {
             .and_then(|p| p.rtt_ms)
             .map(|r| format!(" · {r} ms"))
             .unwrap_or_default();
-        format!("{}×{} · {:.0} fps{rtt}", m.rx_width, m.rx_height, m.rx_fps)
+        let route = match self
+            .ctrl
+            .viewer_publisher
+            .and_then(|id| self.ctrl.routes.get(&id))
+            .copied()
+        {
+            Some("Iroh relay") => " · Retransmissor",
+            Some("Iroh direto") => " · Direto",
+            _ => "",
+        };
+        format!(
+            "{}×{} · {:.0} fps{rtt}{route}",
+            m.rx_width, m.rx_height, m.rx_fps
+        )
     }
 
     fn stage_footer(
